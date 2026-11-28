@@ -26,6 +26,7 @@ from pathlib import Path
 import httpx
 import uvicorn
 
+from arke.delegation import Delegation
 from arke.harnesses import Launch
 from arke.runner import Runner
 from arke.webapp import create_app, server_config
@@ -47,7 +48,9 @@ class OfflineRunner(Runner):
         return command
 
 
-def fixtures(workspace: Path, harness: str, *, local: bool = False) -> None:
+def fixtures(
+    workspace: Path, harness: str, *, local: bool = False, child: bool = False
+) -> None:
     source = CODEX_FIXTURE if harness == "codex" else CLAUDE_FIXTURE
     # Record protocol traffic to verify native resume rather than a fresh session.
     source = source.replace(
@@ -60,23 +63,50 @@ def record(value):
     with Path("protocol.jsonl").open("a") as out:
         out.write(json.dumps(value) + "\n")
 record({"argv": sys.argv})
-def bus():
+def tool_socket(server, variable):
     address = None
     for index, arg in enumerate(sys.argv):
-        if arg.startswith("mcp_servers.arke.env="):
-            address = tomllib.loads("env=" + arg.split("=", 1)[1])["env"]["ARKE_MANAGED_SOCKET"]
+        if arg.startswith("mcp_servers." + server + ".env="):
+            address = tomllib.loads("env=" + arg.split("=", 1)[1])["env"].get(variable)
         if arg == "--mcp-config":
-            address = json.loads(sys.argv[index + 1])["mcpServers"]["arke"]["env"]["ARKE_MANAGED_SOCKET"]
+            address = json.loads(sys.argv[index + 1])["mcpServers"].get(server, {}).get("env", {}).get(variable)
+    return address
+def host_call(address, namespace, operation, data):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(10)
+        connection.connect("\0" + address[1:])
+        connection.sendall((json.dumps({"namespace": namespace, "tool": operation, "data": data}) + "\n").encode())
+        return json.loads(connection.makefile("rb").readline())
+def bus():
+    address = tool_socket("arke", "ARKE_MANAGED_SOCKET")
     if address:
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(10)
-            connection.connect("\0" + address[1:])
-            connection.sendall((json.dumps({"tool": "send", "data": {
-                "to": ["human"], "text": "container bus fixture", "request_id": uuid.uuid4().hex
-            }}) + "\n").encode())
-            result = json.loads(connection.makefile("rb").readline())
-            assert "result" in result, result
-            record({"bus": "passed"})
+        result = host_call(address, "bus", "send", {
+            "to": ["human"], "text": "container bus fixture", "request_id": uuid.uuid4().hex
+        })
+        assert "result" in result, result
+        record({"bus": "passed"})
+def delegate():
+    address = tool_socket("arke_agents", "ARKE_AGENT_SOCKET")
+    data = {"profile": "child", "task": "Complete the delegated fixture task", "name": "Delegated fixture child", "request_id": "fixture-child"}
+    if CHILD:
+        assert address is None, "child inherited service tools"
+        bus_address = tool_socket("arke", "ARKE_MANAGED_SOCKET")
+        if bus_address:
+            assert "error" in host_call(bus_address, "agent", "request", data)
+        record({"child_delegation_denied": True})
+        return
+    assert address, "parent lacks injected delegation transport"
+    first = host_call(address, "agent", "request", data)
+    if "error" in first:
+        # Graceful stop closes delegation before the approved turn finishes.
+        assert first["error"] == "this agent execution cannot delegate", first
+        record({"delegation_stopped": True})
+        return
+    retry = host_call(address, "agent", "request", data)
+    assert retry == first, (first, retry)
+    status = host_call(address, "agent", "inspect", {"child_id": first["result"]["id"]})
+    assert status["result"]["id"] == first["result"]["id"]
+    record({"child": first["result"]["id"], "creation_retry": True})
 """,
     )
     source = source.replace(
@@ -84,6 +114,14 @@ def bus():
         "    message = json.loads(line)\n    record(message)",
     )
     source = source.replace("        turn += 1", "        turn += 1\n        bus()")
+    source = source.replace(
+        '        assert message["result"]["decision"] in ("accept", "decline")',
+        '        assert message["result"]["decision"] in ("accept", "decline")\n        delegate()',
+    ).replace(
+        '        pending = None\n        emit({"type": "assistant"',
+        '        pending = None\n        delegate()\n        emit({"type": "assistant"',
+    )
+    source = f"CHILD = {child!r}\n" + source
     executable = workspace / "native-fixture"
     python = sys.executable if local else "/app/.venv/bin/python"
     executable.write_text(f"#!{python}\n" + source)
@@ -240,11 +278,11 @@ async def managed(
     mode = "dashboard" if dashboard else "standalone"
     root.mkdir(parents=True)
     profiles = {}
-    for name in ("shared", "private"):
+    for name in ("shared", "private", "child"):
         workspace, home = root / name / "workspace", root / name / "home"
         workspace.mkdir(parents=True)
         home.mkdir()
-        fixtures(workspace, harness, local=local)
+        fixtures(workspace, harness, local=local, child=name == "child")
         profiles[name] = Launch(
             harness,
             workspace,
@@ -265,10 +303,14 @@ async def managed(
         shared_profile="shared",
         dashboard=dashboard,
         bus_config=bus,
+        delegation={name: Delegation("approval", ("child",), 1) for name in profiles},
     )
     runners: list[Runner] = []
     async with serving(config, runners, local=local) as url:
         cid = await browser(url, mode, "initial")
+        assert not (profiles["child"].cwd / "protocol.jsonl").exists(), (
+            "approval-mode child started before owner resume"
+        )
     assert runners, "browser did not start a worker"
     workspace = profiles["private" if dashboard else "shared"].cwd
     before = (workspace / "protocol.jsonl").read_text()
@@ -284,6 +326,8 @@ async def managed(
         assert not resumed
         assert (workspace / "protocol.jsonl").read_text() == before
         assert await browser(url, mode, "recovery", cid) == cid
+        assert not (profiles["child"].cwd / "protocol.jsonl").exists()
+        assert await browser(url, mode, "delegation", cid) == cid
         if dashboard:
             async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
                 inbox = await client.get(
@@ -321,8 +365,15 @@ async def managed(
     else:
         assert any("--resume=claude-fixture" in r.get("argv", []) for r in records)
     assert any(r.get("bus") == "passed" for r in records) == dashboard
+    children = {r["child"] for r in records if r.get("creation_retry")}
+    assert len(children) == 1, "creation retry or restart duplicated the child"
+    child_records = [
+        json.loads(line)
+        for line in (profiles["child"].cwd / "protocol.jsonl").read_text().splitlines()
+    ]
+    assert any(r.get("child_delegation_denied") for r in child_records)
     print(
-        f"Passed {harness} {mode} ({'scripted local workers' if local else 'container workers'}): browser chat, approvals, redirect, restart, stop/resume, archive/restore, scoped bus calls, worker cleanup.",
+        f"Passed {harness} {mode} ({'scripted local workers' if local else 'container workers'}): browser chat, approvals, redirect, restart, stop/resume, archive/restore, scoped bus calls, child creation/retry/resume, worker cleanup.",
         flush=True,
     )
 

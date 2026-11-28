@@ -1,6 +1,6 @@
 """Process ownership for native adapters, optionally behind a container boundary.
 
-Only adapter commands/events and scoped bus calls cross this connection. The
+Only adapter commands/events and scoped host tool calls cross this connection. The
 worker never receives web credentials or access to the conversation database.
 """
 
@@ -135,23 +135,28 @@ class Runner:
         finally:
             self.pending.pop(number, None)
 
-    async def _bus(self, message: dict[str, Any]) -> None:
+    async def _host_tool(self, message: dict[str, Any], namespace: str) -> None:
+        callback = (
+            self.launch.bus_call if namespace == "bus" else self.launch.agent_call
+        )
+        request, response = namespace + "_request", namespace + "_reply"
         try:
-            if self.launch.bus_call is None:
-                raise ValueError("this worker has no bus capability")
+            if callback is None:
+                raise ValueError(f"this worker has no {namespace} capability")
             # Dashboard owns any underlying thread operation through shutdown.
-            result = self.launch.bus_call(message["tool"], message["data"])
+            # Agent operations stay on the conversation manager's event loop.
+            result = callback(message["tool"], message["data"])
             if inspect.isawaitable(result):
                 result = await result
             reply = {"result": result}
         except Exception as exc:  # noqa: BLE001 — forward failures across the worker boundary
             reply = {"error": str(exc)}
         try:
-            encode_frame({"bus_reply": message["bus_request"], **reply})
+            encode_frame({response: message[request], **reply})
         except ValueError:
-            reply = {"error": "bus result exceeds the worker protocol limit"}
+            reply = {"error": f"{namespace} result exceeds the worker protocol limit"}
         with contextlib.suppress(ConnectionError, BrokenPipeError):
-            await self._write({"bus_reply": message["bus_request"], **reply})
+            await self._write({response: message[request], **reply})
 
     async def _read(self) -> None:
         assert self.process is not None and self.process.stdout is not None
@@ -170,17 +175,18 @@ class Runner:
                     self.events.put_nowait(Event(**value["event"]))
                 elif "failure" in value:
                     self.events.put_nowait(RuntimeError(value["failure"]))
-                elif "bus_request" in value:
-                    # A worker can use only its own injected mailbox capability.
+                elif "bus_request" in value or "agent_request" in value:
+                    namespace = "bus" if "bus_request" in value else "agent"
+                    # A worker can use only its injected host capabilities.
                     if len(self.callbacks) >= 16:
                         await self._write(
                             {
-                                "bus_reply": value["bus_request"],
-                                "error": "too many bus requests",
+                                namespace + "_reply": value[namespace + "_request"],
+                                "error": "too many host tool requests",
                             }
                         )
                         continue
-                    task = asyncio.create_task(self._bus(value))
+                    task = asyncio.create_task(self._host_tool(value, namespace))
                     self.callbacks.add(task)
                     task.add_done_callback(self.callbacks.discard)
                 else:
@@ -224,6 +230,7 @@ class Runner:
                     "launch": launch,
                     "native_id": native_id,
                     "bus": self.launch.bus_call is not None,
+                    "agent_tools": self.launch.agent_call is not None,
                     # This is execution context, never an owner/chat profile setting.
                     "external_sandbox": self.container is not None,
                 },

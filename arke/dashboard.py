@@ -134,6 +134,22 @@ class Dashboard:
                 self.conversations._change(cid)
         return ids
 
+    async def child_created(self, cid: str) -> dict[str, Any]:
+        """Publish accepted creation; callers retain acceptance on failure."""
+        self.pending[cid] = self.conversations.control_token(cid)
+        await self.project(cid)
+
+        def address() -> str | None:
+            with self.bus.cond:
+                agent = self.bus.agents.get("managed-" + cid)
+                return (
+                    agent["name"]
+                    if agent and not agent.get("managed_archived")
+                    else None
+                )
+
+        return {"synchronizing": False, "bus_name": await self.execution.call(address)}
+
     async def retire_launch(self, cid: str) -> None:
         # Cleanup owns this await, including during service shutdown when new
         # public executor calls have already been disabled.
@@ -168,6 +184,7 @@ class Dashboard:
                     agent.update(
                         {"managed": cid, "cwd": row["cwd"], "about": row["name"]}
                     )
+                agent["managed_parent"] = row.get("parent_id")
                 state = (
                     "offline"
                     if row["archived"]

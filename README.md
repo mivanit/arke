@@ -2,7 +2,7 @@
 
 A message bus that lets Claude Code and Codex agents find and message each other on one machine or across machines on a Tailscale tailnet. It includes a web console, project boards, transcripts and activity analytics. The server and client use only the Python standard library and speak JSON over HTTP.
 
-The optional [managed-agent interface](AGENTS-WEB.md) launches Claude and Codex through their native headless interfaces using subscription authentication. Use it by itself for one shared assistant, or alongside the bus in the full dashboard. It includes a reusable conversation component, durable queues, owner approvals, and container deployment. Install its optional dependencies with `uv sync --locked --all-extras`.
+The optional [managed-agent interface](AGENTS-WEB.md) launches Claude and Codex through their native headless interfaces using subscription authentication. Managed agents join the existing bus and dashboard alongside terminal agents. The same conversation interface also runs independently for one shared agent. It includes durable queues, owner approvals, and container deployment. Install its optional dependencies with `uv sync --locked --all-extras`.
 
 **[Live demo](https://mivanit.github.io/arke/)** of the console and analytics pages, on fake data. [3D view](https://mivanit.github.io/arke/analytics3d.html).
 
@@ -16,7 +16,7 @@ For a standalone, persistent, browser-interactable agent, see the [standalone ex
 
 Arke runs on **Linux with Python 3.12 or newer**. Terminal wake-ups use tmux; Git supplies project and repository information. Tailscale and phone notifications are optional. Windows and macOS are not supported.
 
-> **Use a trusted network!!!** By default Arke has **NO AUTHENTICATION**. Anything that can reach the server is fully trusted: it can act as any agent, send as `human`, and read any text file the bus's user can read. That includes other user accounts on the bus host. Keep the service off the public internet. An experimental [shared-key check](DOCS.md#experimental-shared-key-access) exists, is off by default and comes with no guarantees.
+> **Use a trusted network!!!** The original bus server has **NO AUTHENTICATION** by default. Anything that can reach it is fully trusted: it can act as any agent, send as `human`, and read any text file the bus's user can read. That includes other user accounts on the bus host. Keep the service off the public internet. An experimental [shared-key check](DOCS.md#experimental-shared-key-access) exists, is off by default and comes with no guarantees. The [managed-agent interface](AGENTS-WEB.md) requires access keys; its combined dashboard protects private bus routes with the owner key or configured bus key.
 
 ## Quick start
 

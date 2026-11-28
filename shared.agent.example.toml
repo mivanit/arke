@@ -16,3 +16,18 @@ image = "arke-agent:local"
 cwd = ".local/home-workspace"
 native_home = ".local/home-native"
 instructions = "Use the tools supplied by the owner to carry out the requested tasks."
+
+# Optional delegation. Prepare the target workspace and native login separately.
+# Chat users need owner authentication to start approval-mode children.
+# [profiles.home.delegation]
+# mode = "approval" # disabled, approval, or automatic
+# profiles = ["research"]
+# max_children = 4
+#
+# [profiles.research]
+# harness = "codex"
+# runner = "container"
+# image = "arke-agent:local"
+# cwd = ".local/research-workspace"
+# native_home = ".local/research-native"
+# instructions = "Investigate the assigned task and report your findings."

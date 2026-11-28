@@ -1,49 +1,51 @@
 import './chat.js';
 
 const $ = id => document.getElementById(id);
-let key = '', info, selected, loading = 0;
+let info, selected, loading = 0, authAttempt = 0;
+let request = ArkeAuth.bind();
 const chat = document.querySelector('arke-chat');
-try { key = sessionStorage.getItem('arke.key') || ''; } catch { /* memory-only */ }
-async function request(path, options = {}) {
-  const { stream, ...init } = options;
-  const response = await fetch(path, { ...init, headers: { Authorization: 'Bearer ' + key, ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers } });
-  if (!response.ok) {
-    let data = {}; try { data = await response.json(); } catch { /* status is enough */ }
-    const error = new Error(data.error || data.detail || `Request failed (${response.status})`); error.status = response.status; throw error;
-  }
-  return stream ? response : response.json();
-}
 function controls(snapshot = chat.snapshot) {
   const owner = info?.role === 'owner';
   $('lifecycle').hidden = !owner;
+  $('unlock-owner').hidden = !info || owner;
+  $('lock-owner').hidden = !owner;
   for (const action of ['archive', 'restore']) {
     const control = snapshot?.controls?.[action];
     $(action).hidden = !owner || (action === 'archive' ? !!snapshot?.archived : !snapshot?.archived);
     $(action).disabled = !control?.allowed || chat.controlling;
     $(action).title = control?.reason || '';
   }
+  const parent = snapshot?.parent_id || info?.conversations.find(c => c.id === selected)?.parent_id;
+  $('parent').replaceChildren(); $('parent').hidden = !owner || !parent;
+  if (owner && parent) {
+    $('parent').append('Created by another agent. ');
+    const button = document.createElement('button'); button.textContent = 'Open parent';
+    button.onclick = () => load(parent).catch(showError);
+    $('parent').append(button);
+  }
 }
-function select(id) {
+function select(id, reconnect = false) {
   $('select').value = id || '';
-  if (id === selected) { controls(); return; }
+  if (id === selected && !reconnect) { controls(); return; }
+  const preserveDraft = reconnect && id === selected;
   loading++; // Invalidate list/deep-link reads from the previous selection.
   selected = id;
   history.replaceState(null, '', location.pathname + (id ? '#' + encodeURIComponent(id) : ''));
   chat.hidden = !id;
-  if (id) chat.open({ id, request, owner: info.role === 'owner' });
-  else chat.disconnect();
-  controls(id ? chat.snapshot : null);
+  chat.open({ id, request, owner: info?.role === 'owner', preserveDraft });
+  controls();
 }
-async function load(preferred) {
-  const generation = ++loading;
-  const next = await request('/api/conversations' + ($('show-archived').checked ? '?include_archived=true' : ''));
+async function load(preferred, supplied, reconnect = false) {
+  const generation = ++loading, reading = request;
+  const next = supplied || await reading('/api/conversations' + ($('show-archived').checked ? '?include_archived=true' : '')).catch(error => {
+    if (generation === loading) throw error;
+    return null;
+  });
   if (generation !== loading) return;
   const candidate = preferred || selected || decodeURIComponent(location.hash.slice(1));
   if (candidate && !next.conversations.some(c => c.id === candidate) && next.role === 'owner') {
     try {
-      // An archived deep link or open conversation stays available even when
-      // the normal list hides archives. Refreshing never reopens the component.
-      const row = await request('/api/conversations/' + encodeURIComponent(candidate));
+      const row = await reading('/api/conversations/' + encodeURIComponent(candidate));
       if (generation !== loading) return;
       next.conversations.push(row);
     } catch (error) { if (generation !== loading) return; if (error.status !== 404) throw error; }
@@ -51,17 +53,49 @@ async function load(preferred) {
   if (generation !== loading) return;
   info = next;
   $('title').textContent = info.title;
-  $('dashboard').hidden = !info.dashboard;
-  $('create').hidden = info.role !== 'owner';
-  $('agents').hidden = !!info.shared && !info.dashboard;
+  $('dashboard').hidden = !info.dashboard || info.role !== 'owner';
+  $('agents').hidden = !!info.shared && info.role !== 'owner';
   $('workspace').style.gridTemplateColumns = $('agents').hidden ? '1fr' : '';
-  $('select').replaceChildren(...info.conversations.map(c => new Option(c.name + (c.archived ? ' (archived)' : ''), c.id)));
+  $('select').replaceChildren(...info.conversations.map(c => new Option(c.name + (c.parent_id ? ' (child)' : '') + (c.archived ? ' (archived)' : ''), c.id)));
+  const sharedProfile = info.conversations.find(c => c.id === info.shared)?.profile;
+  const profiles = info.profiles.filter(p => p.id !== sharedProfile);
   const previousProfile = $('profiles').value;
-  $('profiles').replaceChildren(...info.profiles.map(p => new Option(`${p.harness} · ${p.cwd}`, p.id)));
-  if (info.profiles.some(p => p.id === previousProfile)) $('profiles').value = previousProfile;
+  $('profiles').replaceChildren(...profiles.map(p => new Option(`${p.harness} · ${p.cwd}`, p.id)));
+  if (profiles.some(p => p.id === previousProfile)) $('profiles').value = previousProfile;
+  $('create').hidden = info.role !== 'owner' || !profiles.length;
   $('login').hidden = true; $('workspace').hidden = false; $('lock').hidden = false; $('error').textContent = '';
-  select(info.conversations.some(c => c.id === candidate) ? candidate : info.shared || info.conversations[0]?.id);
-  if (!selected) chat.hidden = true;
+  select(info.conversations.some(c => c.id === candidate) ? candidate : info.shared || info.conversations[0]?.id, reconnect);
+  controls();
+}
+function showError(error) { $('error').textContent = error.message; }
+function cancelOwner() {
+  authAttempt++; $('owner-login').hidden = true; $('owner-key').value = ''; $('owner-error').textContent = '';
+  $('owner-login').querySelector('button').disabled = false;
+}
+function clearView() {
+  loading++; selected = undefined; info = undefined;
+  chat.open({ id: null, request }); chat.hidden = true;
+  $('workspace').hidden = true; $('login').hidden = false; $('lock').hidden = true;
+  $('dashboard').hidden = true; $('select').replaceChildren(); $('profiles').replaceChildren();
+  $('show-archived').checked = false; $('key').value = ''; $('error').textContent = '';
+  $('login').querySelector('button').disabled = false;
+  history.replaceState(null, '', location.pathname); controls();
+}
+async function authenticate(candidate, ownerOnly = false) {
+  const attempt = ++authAttempt, reading = ArkeAuth.bind(candidate);
+  try {
+    const next = await reading('/api/conversations');
+    if (attempt !== authAttempt) return;
+    if (ownerOnly && next.role !== 'owner') throw new Error('Owner key required.');
+    if (!['owner', 'chat'].includes(next.role)) throw new Error('Conversation access required.');
+    ArkeAuth.use(candidate, next.role); request = reading;
+    $('key').value = ''; $('owner-key').value = ''; $('owner-login').hidden = true;
+    await load(undefined, next, true);
+  } catch (error) {
+    if (attempt === authAttempt) $(ownerOnly ? 'owner-error' : 'error').textContent = error.message;
+  } finally {
+    if (attempt === authAttempt) $(ownerOnly ? 'owner-login' : 'login').querySelector('button').disabled = false;
+  }
 }
 chat.addEventListener('lifecycle-change', event => {
   if (event.detail.id !== selected) return;
@@ -70,30 +104,53 @@ chat.addEventListener('lifecycle-change', event => {
   const old = info?.conversations.find(c => c.id === selected);
   if (old && old.archived !== snapshot.archived) {
     Object.assign(old, snapshot);
-    load().catch(error => { $('error').textContent = error.message; });
+    load().catch(showError);
   }
 });
-$('show-archived').onchange = () => load().catch(error => { $('error').textContent = error.message; });
+$('show-archived').onchange = () => load().catch(showError);
+$('refresh-agents').onclick = () => load().catch(showError);
 for (const action of ['archive', 'restore']) $(action).onclick = async () => {
   $(action).disabled = true;
   await chat.lifecycle(action);
   controls();
 };
-$('login').onsubmit = async e => {
-  e.preventDefault(); key = $('key').value;
-  try { await load(); sessionStorage.setItem('arke.key', key); $('key').value = ''; }
-  catch (error) { $('error').textContent = error.message; }
+$('login').onsubmit = e => {
+  e.preventDefault(); $('login').querySelector('button').disabled = true;
+  authenticate($('key').value);
 };
-$('lock').onclick = () => {
-  document.querySelector('arke-chat').disconnect(); key = '';
-  try { sessionStorage.removeItem('arke.key'); } catch { /* memory-only */ }
-  location.reload();
+$('unlock-owner').onclick = () => {
+  cancelOwner(); $('owner-login').hidden = false; $('owner-key').focus();
 };
+$('owner-login').onsubmit = e => {
+  e.preventDefault(); $('owner-login').querySelector('button').disabled = true; $('owner-error').textContent = '';
+  authenticate($('owner-key').value, true);
+};
+$('cancel-owner').onclick = cancelOwner;
+$('lock-owner').onclick = () => {
+  cancelOwner(); loading++;
+  const shared = info?.shared, sameConversation = shared && selected === shared;
+  const fallback = ArkeAuth.lockOwner(); request = ArkeAuth.bind();
+  if (!fallback) { clearView(); return; }
+  $('show-archived').checked = false;
+  // Remove private data immediately, even if the fallback credential was revoked.
+  if (!sameConversation) clearView();
+  else {
+    info = { ...info, role: 'chat', profiles: [], conversations: info.conversations.filter(c => c.id === shared) };
+    $('agents').hidden = true; $('dashboard').hidden = true; $('create').hidden = true;
+    $('select').replaceChildren(); $('profiles').replaceChildren();
+    select(shared, true); controls();
+  }
+  load(shared).catch(showError);
+};
+$('lock').onclick = () => { cancelOwner(); ArkeAuth.clear(); request = ArkeAuth.bind(); clearView(); };
 $('select').onchange = () => select($('select').value);
 $('create').onsubmit = async e => {
   e.preventDefault(); const form = new FormData(e.target), button = e.target.querySelector('button'); button.disabled = true;
-  try { const result = await request('/api/conversations', { method: 'POST', body: JSON.stringify(Object.fromEntries(form)) }); await load(result.id); }
-  catch (error) { $('error').textContent = error.message; }
+  const generation = loading, creating = request;
+  try {
+    const result = await creating('/api/conversations', { method: 'POST', body: JSON.stringify(Object.fromEntries(form)) });
+    if (generation === loading) await load(result.id);
+  } catch (error) { if (generation === loading) showError(error); }
   finally { button.disabled = false; }
 };
-if (key) load().catch(error => { $('error').textContent = error.message; });
+if (ArkeAuth.key()) authenticate(ArkeAuth.key());

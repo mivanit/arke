@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .harnesses import Adapter, Launch, adapter
+from .harnesses.base import SERVICE_MCP_SERVER
 from .harnesses.events import READ_BATCH
 from .wire import MAX_FRAME, PipeWriter, encode_frame
 
@@ -35,6 +36,7 @@ async def serve() -> None:
     replies: dict[int, asyncio.Future[Any]] = {}
     sequence = 0
     socket_server: asyncio.Server | None = None
+    host_namespaces: set[str] = set()
     closing = False
 
     async def bus_connection(
@@ -51,13 +53,16 @@ async def serve() -> None:
                 raise PermissionError("bus socket belongs to another execution user")
             async with asyncio.timeout(30):
                 message = json.loads(await stream.readline())
+                namespace = message.get("namespace", "bus")
+                if closing or namespace not in host_namespaces:
+                    raise ValueError("this worker has no such host capability")
                 sequence += 1
                 number = sequence
                 future = asyncio.get_running_loop().create_future()
                 replies[number] = future
                 await emit(
                     {
-                        "bus_request": number,
+                        namespace + "_request": number,
                         "tool": message["tool"],
                         "data": message["data"],
                     }
@@ -106,27 +111,43 @@ async def serve() -> None:
                 if native is not None:
                     raise RuntimeError("worker already opened")
                 launch = Launch(
-                    **(params["launch"] | {"cwd": Path(params["launch"]["cwd"])})
+                    **(
+                        params["launch"]
+                        | {"cwd": Path(params["launch"]["cwd"]), "service_tools": False}
+                    )
                 )
-                if params.get("bus"):
+                if SERVICE_MCP_SERVER in launch.mcp_servers:
+                    raise ValueError(
+                        "the service reserves the MCP server name arke_agents"
+                    )
+                if params.get("bus") or params.get("agent_tools"):
                     socket_path = "@arke-bus-" + uuid.uuid4().hex
                     socket_server = await asyncio.start_unix_server(
                         bus_connection, path="\0" + socket_path[1:], limit=MAX_FRAME
                     )
-                    if "arke" in launch.mcp_servers:
+                    if params.get("bus") and "arke" in launch.mcp_servers:
                         raise ValueError(
                             "the dashboard reserves the MCP server name arke"
                         )
+                    servers = dict(launch.mcp_servers)
+                    if params.get("bus"):
+                        host_namespaces.add("bus")
+                        servers["arke"] = {
+                            "command": sys.executable,
+                            "args": ["-m", "arke.bus_tools"],
+                            "env": {"ARKE_MANAGED_SOCKET": socket_path},
+                        }
+                    if params.get("agent_tools"):
+                        host_namespaces.add("agent")
+                        servers[SERVICE_MCP_SERVER] = {
+                            "command": sys.executable,
+                            "args": ["-m", "arke.agent_tools"],
+                            "env": {"ARKE_AGENT_SOCKET": socket_path},
+                        }
                     launch = replace(
                         launch,
-                        mcp_servers=launch.mcp_servers
-                        | {
-                            "arke": {
-                                "command": sys.executable,
-                                "args": ["-m", "arke.bus_tools"],
-                                "env": {"ARKE_MANAGED_SOCKET": socket_path},
-                            }
-                        },
+                        mcp_servers=servers,
+                        service_tools="agent" in host_namespaces,
                     )
                 external_sandbox = params.get("external_sandbox", False)
                 if type(external_sandbox) is not bool:
@@ -174,8 +195,9 @@ async def serve() -> None:
                 batch = 0
                 await asyncio.sleep(0)
             value = json.loads(line)
-            if "bus_reply" in value:
-                future = replies.get(value["bus_reply"])
+            if "bus_reply" in value or "agent_reply" in value:
+                number = value.get("bus_reply", value.get("agent_reply"))
+                future = replies.get(number)
                 if future is not None and not future.done():
                     if "error" in value:
                         future.set_exception(RuntimeError(value["error"]))

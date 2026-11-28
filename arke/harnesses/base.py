@@ -14,6 +14,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+SERVICE_MCP_SERVER = "arke_agents"
+SERVICE_MCP_TOOLS = frozenset({"request_agent", "inspect_child"})
+
 
 class SubscriptionRequired(RuntimeError):
     """Native subscription authentication is missing or overridden."""
@@ -36,6 +39,12 @@ class Launch:
     bus_call: Callable[[str, dict[str, Any]], Any] | None = field(
         default=None, repr=False, compare=False
     )
+    agent_call: Callable[[str, dict[str, Any]], Any] | None = field(
+        default=None, repr=False, compare=False
+    )
+    # Set by the worker only after injecting its reserved service MCP server.
+    # It permits calling that server; the supervisor still authorizes operations.
+    service_tools: bool = field(default=False, repr=False, compare=False)
     protected_paths: tuple[Path, ...] = field(default=(), repr=False, compare=False)
 
 

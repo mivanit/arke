@@ -92,7 +92,7 @@ const owner = 'a'.repeat(43), guest = 'b'.repeat(43);
       await send('queued across restart');
       await wait(() => document.querySelector('arke-chat').snapshot.queue.some(q => q.text === 'queued across restart'));
       await viewer.close();
-    } else {
+    } else if (phase === 'recovery') {
       assert.equal(cid, savedID);
       const recovered = await snapshot();
       assert.equal(recovered.paused, true);
@@ -136,6 +136,46 @@ const owner = 'a'.repeat(43), guest = 'b'.repeat(43);
         const s = document.querySelector('arke-chat').snapshot;
         return s.paused && !s.stopping && !s.retiring && !s.active && !s.approvals.length;
       });
+    } else {
+      assert.equal(phase, 'delegation'); assert.equal(cid, savedID);
+      const parentBefore = await snapshot();
+      const listing = await page.evaluate(async key => (await fetch('/api/conversations', { headers: { Authorization: 'Bearer ' + key } })).json(), owner);
+      const children = listing.conversations.filter(c => c.parent_id === cid);
+      assert.equal(children.length, 1, 'exact creation retries and restart retain one child');
+      const child = children[0];
+      assert.equal(child.paused, true); assert.equal(child.active, null);
+      const denied = await page.evaluate(async ({ id, key }) => (await fetch('/api/conversations/' + id, { headers: { Authorization: 'Bearer ' + key } })).status, { id: child.id, key: guest });
+      assert.equal(denied, 403, 'chat credential cannot open the private child');
+      await page.locator('#refresh-agents').click();
+      await page.waitForFunction(id => Array.from(document.querySelector('#select').options).some(o => o.value === id), child.id);
+      await page.locator('#select').selectOption(child.id);
+      await page.waitForFunction(id => document.querySelector('arke-chat').snapshot?.id === id, child.id);
+      const waiting = await snapshot();
+      assert.equal(waiting.paused, true); assert.equal(waiting.active, null);
+      assert.equal(waiting.queue.length, 1);
+      assert.equal(waiting.queue[0].origin, 'agent:' + cid);
+      assert.match(await chat.locator('#queue').textContent(), /Parent agent/);
+      await chat.getByRole('button', { name: 'Resume queue', exact: true }).click();
+      await allow();
+      await wait(() => document.querySelector('arke-chat').snapshot.queue.length === 0);
+      assert.match(await chat.locator('#history').textContent(), /Parent agent/);
+      assert.ok((await snapshot()).history.some(item => item.kind === 'message'));
+      await chat.getByRole('button', { name: 'Stop now', exact: true }).click();
+      await wait(() => {
+        const s = document.querySelector('arke-chat').snapshot;
+        return s.paused && !s.active && !s.stopping && !s.retiring;
+      });
+      if (mode === 'dashboard') {
+        await page.waitForFunction(async ({ parent, child, key }) => {
+          const response = await fetch('/agents', { headers: { Authorization: 'Bearer ' + key } });
+          const agents = await response.json();
+          return agents.some(a => a.managed === parent) && agents.some(a => a.managed === child);
+        }, { parent: cid, child: child.id, key: owner });
+      }
+      await page.getByRole('button', { name: 'Open parent', exact: true }).click();
+      await page.waitForFunction(id => document.querySelector('arke-chat').snapshot?.id === id, cid);
+      assert.equal((await snapshot()).paused, true);
+      assert.equal((await snapshot()).history.length, parentBefore.history.length, 'child completion never continues the parent');
     }
     assert.deepEqual(errors, []);
     assert.equal(await chat.locator('#error').textContent(), '');

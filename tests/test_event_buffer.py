@@ -202,7 +202,7 @@ def test_bus_callback_is_awaited_and_oversized_reply_is_explicit(
         runner.process = cast(
             asyncio.subprocess.Process, SimpleNamespace(stdin=Input())
         )
-        await runner._bus({"bus_request": 1, "tool": "inbox", "data": {}})
+        await runner._host_tool({"bus_request": 1, "tool": "inbox", "data": {}}, "bus")
         assert called
         reply = json.loads(frames[0])
         assert reply["bus_reply"] == 1 and "exceeds" in reply["error"]

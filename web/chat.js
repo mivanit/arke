@@ -5,6 +5,7 @@ const element = (tag, text, parent) => { const el = document.createElement(tag);
 const HISTORY_ROWS = 300;
 const HISTORY_BYTES = 1024 * 1024;
 const errorText = error => typeof error === 'string' ? error : error?.message || (error ? JSON.stringify(error) : '');
+const originLabel = origin => origin === 'bus' ? 'Bus notification' : origin?.startsWith('agent:') ? 'Parent agent' : 'You';
 
 export class ArkeChat extends HTMLElement {
   constructor() {
@@ -48,7 +49,8 @@ export class ArkeChat extends HTMLElement {
     this.$('detail').onclose = () => { if (!this.$('detail').open) { this.detailGeneration++; this.$('detail-text').textContent = ''; } };
   }
 
-  async open({ id, request, owner = false }) {
+  async open({ id, request, owner = false, preserveDraft = false }) {
+    const draft = preserveDraft && id === this.id ? { text: this.$('message').value, interrupt: this.$('interrupt').checked, pending: this.pending } : null;
     this.disconnect();
     this.sending = false; this.controlling = false;
     this.id = id; this.request = request; this.owner = owner; this.snapshot = null; this.snapshotHistorySeen = false; this.history = new Map();
@@ -61,11 +63,13 @@ export class ArkeChat extends HTMLElement {
     this.$('send').disabled = true; this.$('earlier').hidden = true; this.$('earlier').disabled = false; this.$('latest').hidden = true; this.$('resume').hidden = true;
     this.approvalsSignature = ''; this.$('error').textContent = ''; this.$('message').value = '';
     this.$('interrupt').checked = false; this.$('interrupt').disabled = true;
-    try { this.pending = JSON.parse(sessionStorage.getItem('arke.pending.' + id) || 'null'); } catch { this.pending = null; }
+    try { this.pending = id ? JSON.parse(sessionStorage.getItem('arke.pending.' + id) || 'null') : null; } catch { this.pending = null; }
+    if (draft) this.pending = draft.pending;
     if (this.pending) { this.$('message').value = this.pending.text; this.$('send').textContent = 'Retry same message'; }
     else this.$('send').textContent = 'Send';
+    if (draft) { this.$('message').value = draft.text; this.$('interrupt').checked = draft.interrupt; }
     this.controller = new AbortController();
-    this.follow(this.controller);
+    if (id) this.follow(this.controller);
   }
 
   disconnectedCallback() { this.disconnect(); }
@@ -221,7 +225,7 @@ export class ArkeChat extends HTMLElement {
     this.$('queue').replaceChildren();
     for (const item of snapshot.queue) {
       const box = element('div', undefined, this.$('queue')); box.className = 'pending';
-      element('b', item.status + (item.origin === 'bus' ? ' · bus notification' : ''), box);
+      element('b', item.status + (item.origin === 'bus' || item.origin?.startsWith('agent:') ? ' · ' + originLabel(item.origin) : ''), box);
       element('p', item.text, box);
       if (this.owner && ['queued', 'held'].includes(item.status)) {
         element('button', 'Discard', box).onclick = () => this.action('/requests/' + encodeURIComponent(item.id) + '/discard', {});
@@ -296,7 +300,7 @@ export class ArkeChat extends HTMLElement {
       let row = this.rows.get(item.seq);
       if (!row) {
         row = element('article'); row.dataset.kind = item.kind; this.rows.set(item.seq, row);
-        element('small', item.kind === 'user' ? (item.data.origin === 'bus' ? 'Bus notification' : 'You') : item.kind === 'message' ? 'Agent' : item.data.status || item.kind, row);
+        element('small', item.kind === 'user' ? originLabel(item.data.origin) : item.kind === 'message' ? 'Agent' : item.data.status || item.kind, row);
         if (item.deferred) {
           element('button', 'Load full output', row).onclick = () => this.detail(item);
         } else if (item.kind === 'tool') {

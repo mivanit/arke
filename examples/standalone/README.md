@@ -30,7 +30,10 @@ Open `http://127.0.0.1:7781`. Startup creates two private keys:
 
 Read the appropriate key locally and enter it in the browser; never put a key in a
 URL. Everyone using the chat key sees the same conversation and history. The owner
-opens the same conversation with the owner key to answer permission requests.
+key unlocks controls in that conversation through **Unlock owner controls**. It
+grants administration of this service, including any private child conversations.
+Keys remain available across reloads within the same tab. **Lock owner controls**
+returns to chat access; **Lock this tab** removes the tab's credentials.
 
 Try:
 
@@ -97,6 +100,13 @@ Replace these domain operations with your own database rules, keep validation an
 transactions in the tool implementation, and configure that tool server in the
 profile. Arke continues to own conversation state, permissions, streaming, and
 worker lifecycle.
+
+The example leaves agent delegation disabled. To let this agent request or start
+other persistent agents, configure separate container profiles and a delegation
+policy as described in [AGENTS-WEB.md](../../AGENTS-WEB.md#let-managed-agents-create-child-agents).
+Choose `approval` to save each child paused for an owner to start, or `automatic`
+to start it immediately within the configured child limit. Delegation also works
+without the agent bus. The chat key continues to expose only the shared conversation.
 
 The example uses its own fresh inventory schema; it does not migrate or interpret
 an existing database. No third-party code is copied into the repository.

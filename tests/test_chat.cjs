@@ -327,6 +327,190 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     assert.equal(await shell.locator('#select').inputValue(), 'one');
     assert.equal(await shell.locator('arke-chat #message').inputValue(), 'draft in the new selection');
     await shell.close();
+
+    // Elevation uses the real shared auth helper and shell. A bus credential
+    // accepted by /agents must never be mistaken for owner authority.
+    const access = await browser.newPage(), accessErrors = [], sent = [];
+    access.on('pageerror', error => accessErrors.push(error.message));
+    const shared = { ...state('shared', false), profile: 'shared', name: 'Shared agent', approvals: [{ id: 'ask', kind: 'permission', details: { command: 'example' } }] };
+    const child = { ...state('child', false), profile: 'worker', parent_id: 'shared', history: [{ seq: 1, kind: 'message', data: { text: 'private child history' } }] };
+    let loseSend = true, heldOwner, ownerEntered, heldOwnerEvents, ownerEventsEntered, chatRevoked = false;
+    await access.route('http://access.test/**', async route => {
+      const url = new URL(route.request().url()), token = route.request().headers().authorization;
+      if (url.pathname === '/api/conversations') {
+        if (token === 'Bearer owner' && heldOwner) { ownerEntered(); await heldOwner; }
+        if (token === 'Bearer chat' && chatRevoked) return route.fulfill({ status: 401, contentType: 'application/json', body: '{"detail":"chat key revoked"}' });
+        if (!['Bearer owner', 'Bearer chat'].includes(token)) return route.fulfill({ status: 401, contentType: 'application/json', body: '{"detail":"access key required"}' });
+        const owner = token === 'Bearer owner';
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ role: owner ? 'owner' : 'chat', shared: 'shared', title: 'Agent', dashboard: true,
+          profiles: owner ? [{ id: 'shared', harness: 'codex', cwd: '/shared' }, { id: 'worker', harness: 'codex', cwd: '/worker' }] : [], conversations: owner ? [shared, child] : [shared] }) });
+      }
+      if (url.pathname === '/agents') return route.fulfill({ status: ['Bearer owner', 'Bearer bus'].includes(token) ? 200 : 401, contentType: 'application/json', body: '[]' });
+      if (url.pathname.startsWith('/api/conversations/')) {
+        const parts = url.pathname.split('/'), row = parts[3] === 'shared' ? shared : child;
+        if (token !== 'Bearer owner' && !(token === 'Bearer chat' && row.id === 'shared' && !chatRevoked)) return route.fulfill({ status: 403, contentType: 'application/json', body: '{"detail":"forbidden"}' });
+        if (parts[4] === 'events') {
+          if (token === 'Bearer owner' && row.id === 'child' && heldOwnerEvents) { ownerEventsEntered(); await heldOwnerEvents; }
+          return route.fulfill({ contentType: 'text/event-stream', body: 'event: snapshot\ndata: ' + JSON.stringify(row) + '\n\n' });
+        }
+        if (parts[4] === 'messages') {
+          sent.push({ token, body: JSON.parse(route.request().postData()) });
+          if (loseSend) { loseSend = false; return route.abort(); }
+          return route.fulfill({ contentType: 'application/json', body: '{}' });
+        }
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify(row) });
+      }
+      if (url.pathname === '/legacy') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><script src="/auth.js"></script><p>Existing dashboard authentication</p>' });
+      const file = url.pathname.endsWith('.js') ? path.basename(url.pathname) : url.pathname.endsWith('.css') ? 'chat.css' : 'chat.html';
+      return route.fulfill({ contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html', body: fs.readFileSync(path.join(__dirname, '../web', file), 'utf8') });
+    });
+    const chatReady = () => access.waitForFunction(() => document.querySelector('arke-chat').snapshot?.id === 'shared');
+    const fixtureReady = async (promise, name) => {
+      let timeout;
+      try { await Promise.race([promise, new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('Timed out waiting for ' + name)), 10000); })]); }
+      finally { clearTimeout(timeout); }
+    };
+    const enterOwner = async key => {
+      await access.locator('#unlock-owner').click(); await access.locator('#owner-key').fill(key);
+      await access.locator('#owner-login button:not([type=button])').click();
+    };
+    await access.goto('http://access.test/chat');
+    await access.locator('#key').fill('chat'); await access.locator('#login button').click(); await chatReady();
+    assert.equal(await access.locator('arke-chat').getByRole('button', { name: 'Allow once' }).count(), 0);
+    await access.locator('arke-chat #message').fill('uncertain shared message');
+    await access.locator('arke-chat #send').click();
+    await access.waitForFunction(() => { const c = document.querySelector('arke-chat'); return c.pending && !c.sending; });
+    const pendingID = await access.evaluate(() => document.querySelector('arke-chat').pending.request_id);
+    await access.locator('arke-chat #message').fill('new shared draft');
+    await enterOwner('wrong'); await access.locator('#owner-error').filter({ hasText: 'access key required' }).waitFor();
+    assert.equal(await access.evaluate(() => sessionStorage.getItem('arke.key')), 'chat');
+    assert.equal(await access.locator('arke-chat #message').inputValue(), 'new shared draft');
+    await access.locator('#owner-key').fill('chat'); await access.locator('#owner-login button:not([type=button])').click();
+    await access.locator('#owner-error').filter({ hasText: 'Owner key required' }).waitFor();
+    await access.locator('#owner-key').fill('bus'); await access.locator('#owner-login button:not([type=button])').click();
+    await access.locator('#owner-error').filter({ hasText: 'access key required' }).waitFor();
+    await access.locator('#owner-key').fill('owner'); await access.locator('#owner-login button:not([type=button])').click();
+    await access.locator('arke-chat').getByRole('button', { name: 'Allow once' }).waitFor();
+    assert.equal(await access.evaluate(() => sessionStorage.getItem('arke.key')), 'owner');
+    assert.equal(await access.evaluate(() => sessionStorage.getItem('arke.chat-key')), 'chat');
+    assert.equal(await access.locator('arke-chat #message').inputValue(), 'new shared draft');
+    assert.equal(await access.evaluate(() => document.querySelector('arke-chat').pending.request_id), pendingID);
+    assert.equal(await access.locator('#select option').count(), 2);
+    assert.equal(await access.locator('#profiles option').count(), 1, 'reserved shared profile is not offered for new agents');
+    await access.locator('#lock-owner').click(); await chatReady();
+    assert.equal(await access.locator('arke-chat').getByRole('button', { name: 'Allow once' }).count(), 0);
+    assert.equal(await access.locator('arke-chat #message').inputValue(), 'new shared draft');
+    assert.equal(await access.evaluate(() => document.querySelector('arke-chat').pending.request_id), pendingID);
+    await access.locator('arke-chat #send').click();
+    await access.waitForFunction(() => !document.querySelector('arke-chat').pending);
+    assert.equal(sent.length, 2); assert.equal(sent[0].body.request_id, sent[1].body.request_id);
+    assert.equal(sent[1].token, 'Bearer chat');
+
+    // Delayed elevation cannot succeed after Cancel, or after Lock this tab.
+    for (const cancel of ['#cancel-owner', '#lock']) {
+      let release;
+      heldOwner = new Promise(resolve => { release = resolve; });
+      const entered = new Promise(resolve => { ownerEntered = resolve; });
+      await enterOwner('owner'); await entered;
+      await access.locator(cancel).click();
+      const response = access.waitForResponse(r => r.url() === 'http://access.test/api/conversations' && r.request().headers().authorization === 'Bearer owner');
+      release(); await (await response).finished(); heldOwner = null;
+      await access.waitForTimeout(50);
+      assert.equal(await access.evaluate(() => sessionStorage.getItem('arke.key')), cancel === '#lock' ? null : 'chat');
+      assert.equal(await access.locator('#lock-owner').isHidden(), true);
+    }
+    assert.equal(await access.evaluate(() => sessionStorage.getItem('arke.chat-key')), null);
+    await access.locator('#key').fill('chat'); await access.locator('#login button').click(); await chatReady();
+    await enterOwner('owner'); await access.locator('#lock-owner').waitFor();
+    await access.locator('#select').selectOption('child');
+    await access.waitForFunction(() => document.querySelector('arke-chat').snapshot?.id === 'child');
+    assert.match(await access.locator('arke-chat #history').textContent(), /private child history/);
+    await access.locator('arke-chat #message').fill('private draft');
+    await access.locator('#lock-owner').click(); await chatReady();
+    assert.doesNotMatch(await access.locator('arke-chat #history').textContent(), /private child history/);
+    assert.equal(await access.locator('arke-chat #message').inputValue(), '');
+
+    // A list refresh begun with owner access cannot restore owner controls or
+    // child entries after the tab has returned to chat access.
+    await enterOwner('owner'); await access.locator('#lock-owner').waitFor();
+    await access.locator('arke-chat #message').fill('keep this shared draft');
+    let releaseOwnerList;
+    heldOwner = new Promise(resolve => { releaseOwnerList = resolve; });
+    const ownerListEntered = new Promise(resolve => { ownerEntered = resolve; });
+    await access.locator('#refresh-agents').click(); await fixtureReady(ownerListEntered, 'owner list refresh');
+    await access.locator('#lock-owner').click(); await chatReady();
+    const oldOwnerList = access.waitForResponse(r => r.url() === 'http://access.test/api/conversations' && r.request().headers().authorization === 'Bearer owner');
+    releaseOwnerList(); await (await oldOwnerList).finished(); heldOwner = null;
+    await access.waitForTimeout(50);
+    assert.equal(await access.locator('#lock-owner').isHidden(), true);
+    assert.equal(await access.locator('#agents').isHidden(), true);
+    assert.deepEqual(await access.locator('#select option').evaluateAll(options => options.map(option => option.value)), ['shared']);
+    assert.equal(await access.locator('#profiles option').count(), 0);
+    assert.equal(await access.locator('arke-chat #message').inputValue(), 'keep this shared draft');
+    assert.equal(await access.evaluate(() => sessionStorage.getItem('arke.key')), 'chat');
+
+    // Simulate a transport that delivers a privileged stream after cancellation.
+    // The component's access generation must protect the view independently of
+    // whether the underlying fetch honors its abort signal.
+    await enterOwner('owner'); await access.locator('#lock-owner').waitFor();
+    await access.evaluate(() => {
+      const fetch = window.fetch;
+      window.restoreAccessFetch = () => { window.fetch = fetch; };
+      window.fetch = (input, options = {}) => fetch(input, String(input) === '/api/conversations/child/events'
+        && new Headers(options.headers).get('Authorization') === 'Bearer owner'
+        ? { ...options, signal: undefined } : options);
+    });
+    let releaseOwnerEvents;
+    heldOwnerEvents = new Promise(resolve => { releaseOwnerEvents = resolve; });
+    const ownerStreamEntered = new Promise(resolve => { ownerEventsEntered = resolve; });
+    await access.locator('#select').selectOption('child'); await fixtureReady(ownerStreamEntered, 'owner child stream');
+    await access.locator('#lock-owner').click(); await chatReady();
+    const oldOwnerEvents = access.waitForResponse(r => r.url() === 'http://access.test/api/conversations/child/events' && r.request().headers().authorization === 'Bearer owner');
+    releaseOwnerEvents(); await oldOwnerEvents; heldOwnerEvents = null;
+    await access.waitForTimeout(50);
+    assert.equal(await access.evaluate(() => document.querySelector('arke-chat').snapshot.id), 'shared');
+    assert.equal(await access.evaluate(() => document.querySelector('arke-chat').owner), false);
+    assert.equal(await access.locator('#lock-owner').isHidden(), true);
+    assert.equal(await access.locator('arke-chat').getByRole('button', { name: 'Allow once' }).count(), 0);
+    assert.doesNotMatch(await access.locator('arke-chat #history').textContent(), /private child history/);
+    await access.evaluate(() => { window.restoreAccessFetch(); delete window.restoreAccessFetch; });
+
+    // Even a revoked fallback credential must remove the private view before
+    // its validation fails. Re-entering valid chat access starts with no private draft.
+    await enterOwner('owner'); await access.locator('#lock-owner').waitFor();
+    await access.locator('#select').selectOption('child');
+    await access.waitForFunction(() => document.querySelector('arke-chat').snapshot?.id === 'child');
+    await access.locator('arke-chat #message').fill('private draft before revoked fallback');
+    chatRevoked = true;
+    await access.locator('#lock-owner').click();
+    await access.locator('#error').filter({ hasText: 'chat key revoked' }).waitFor();
+    assert.equal(await access.locator('#workspace').isHidden(), true);
+    assert.equal(await access.locator('#login').isVisible(), true);
+    assert.equal(await access.locator('#lock-owner').isHidden(), true);
+    assert.equal(await access.locator('#select option').count(), 0);
+    assert.equal(await access.locator('#profiles option').count(), 0);
+    assert.equal(await access.locator('arke-chat #history').textContent(), '');
+    assert.equal(await access.locator('arke-chat #message').inputValue(), '');
+    assert.equal(await access.evaluate(() => document.querySelector('arke-chat').snapshot), null);
+    assert.equal(await access.evaluate(() => sessionStorage.getItem('arke.key')), 'chat');
+    chatRevoked = false;
+    await access.locator('#key').fill('chat'); await access.locator('#login button').click(); await chatReady();
+    assert.equal(await access.locator('arke-chat #message').inputValue(), '');
+
+    // Existing dashboard pages and the managed shell share tab credentials,
+    // without claiming that a legacy bus key carries the owner role.
+    await enterOwner('owner'); await access.locator('#lock-owner').waitFor();
+    await access.goto('http://access.test/legacy');
+    assert.equal(await access.evaluate(async () => (await ArkeAuth.fetch('/agents')).status), 200);
+    await access.goto('http://access.test/chat#shared'); await chatReady();
+    assert.equal(await access.locator('#lock-owner').isVisible(), true);
+    await access.reload(); await chatReady();
+    assert.equal(await access.locator('#lock-owner').isVisible(), true);
+    await access.locator('#lock-owner').click(); await chatReady();
+    assert.equal(await access.evaluate(() => sessionStorage.getItem('arke.key')), 'chat');
+    assert.deepEqual(accessErrors, []);
+    await access.close();
+    console.log('ok: owner elevation, rejected keys, retained drafts/receipts, delayed authentication and privileged reads, revoked chat fallback, child navigation, and dashboard credential continuity');
     console.log('ok: reusable chat, held queues, owner approvals, inert content, retry, navigation races, draft preservation, history recovery, stream cleanup, lifecycle controls, and archive navigation');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

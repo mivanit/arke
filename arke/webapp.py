@@ -95,7 +95,11 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
             (config.state, *config.protected_paths),
         )
     manager = Conversations(
-        config.state / "conversations.sqlite3", config.profiles, app.state.factory
+        config.state / "conversations.sqlite3",
+        config.profiles,
+        app.state.factory,
+        delegation=config.delegation,
+        shared_profile=config.shared_profile,
     )
     app.state.service_running = True
     app.state.conversations = manager
@@ -110,6 +114,9 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
             # background work until sharing and mount validation have succeeded.
             app.state.dashboard = Dashboard(config, manager)
             protected += app.state.dashboard.protected_paths
+        manager.protected_paths = protected
+        if app.state.dashboard:
+            manager.child_created = app.state.dashboard.child_created
         old_shared = manager.db.execute(
             "SELECT value FROM metadata WHERE key='shared_conversation'"
         ).fetchone()
@@ -275,7 +282,7 @@ def create_app(
 
     @app.get("/chat/{asset}")
     async def chat_asset(asset: str) -> Response:
-        if asset not in ("chat.js", "chat.css", "app.js"):
+        if asset not in ("chat.js", "chat.css", "app.js", "auth.js"):
             raise HTTPException(404)
         return FileResponse(assets() / asset)
 

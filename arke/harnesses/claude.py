@@ -24,6 +24,8 @@ from claude_agent_sdk import (
 from claude_agent_sdk.types import StreamEvent, ToolUseBlock
 
 from .base import (
+    SERVICE_MCP_SERVER,
+    SERVICE_MCP_TOOLS,
     Event,
     Launch,
     SubscriptionRequired,
@@ -46,6 +48,15 @@ class Claude:
     ) -> PermissionResultAllow | PermissionResultDeny:
         if self.events.failure is not None:
             return PermissionResultDeny(message="Native event delivery failed")
+        if (
+            self.launch.service_tools
+            and SERVICE_MCP_SERVER in self.launch.mcp_servers
+            and name
+            in {f"mcp__{SERVICE_MCP_SERVER}__{tool}" for tool in SERVICE_MCP_TOOLS}
+        ):
+            # This only reaches the supervisor's policy check. Approval mode
+            # creates a paused child; no native permission grants launch access.
+            return PermissionResultAllow(updated_input=inputs)
         request_id = uuid.uuid4().hex
         future: asyncio.Future[dict[str, Any]] = (
             asyncio.get_running_loop().create_future()

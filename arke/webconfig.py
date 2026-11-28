@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .delegation import Delegation, validate_delegation
 from .harnesses import Launch
 
 
@@ -32,6 +33,7 @@ class WebConfig:
     # credential/config files outside the default state directory.
     protected_paths: tuple[Path, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
+    delegation: dict[str, Delegation] = field(default_factory=dict)
 
 
 def private_key(path: Path) -> str:
@@ -68,7 +70,25 @@ def load(path: Path) -> WebConfig:
 
     state = resolve(web.get("state_dir", ".local/conversations"))
     profiles = {}
-    for name, values in data.get("profiles", {}).items():
+    delegation = {}
+    for name, raw_values in data.get("profiles", {}).items():
+        values: dict[str, Any] = dict(raw_values)
+        policy = values.pop("delegation", None)
+        if policy is not None:
+            if not isinstance(policy, dict) or set(policy) - {
+                "mode",
+                "profiles",
+                "max_children",
+            }:
+                raise ValueError(f"{name}: invalid delegation settings")
+            targets = policy.get("profiles", [])
+            if not isinstance(targets, list) or any(
+                not isinstance(t, str) for t in targets
+            ):
+                raise ValueError(
+                    f"{name}: delegation profiles must be an array of names"
+                )
+            delegation[name] = Delegation(**(policy | {"profiles": tuple(targets)}))
         if values.get("harness") not in ("claude", "codex"):
             raise ValueError(f"{name}: harness must be claude or codex")
         unknown = set(values) - {
@@ -84,17 +104,11 @@ def load(path: Path) -> WebConfig:
         }
         if unknown:
             raise ValueError(f"{name}: unknown settings: {', '.join(sorted(unknown))}")
-        profiles[name] = Launch(
-            **(
-                values
-                | {
-                    "cwd": resolve(values["cwd"]),
-                    "native_home": resolve(values["native_home"])
-                    if values.get("native_home")
-                    else None,
-                }
-            )
+        values["cwd"] = resolve(values["cwd"])
+        values["native_home"] = (
+            resolve(values["native_home"]) if values.get("native_home") else None
         )
+        profiles[name] = Launch(**values)
         if profiles[name].runner not in ("local", "container"):
             raise ValueError(f"{name}: runner must be local or container")
     if not profiles:
@@ -102,6 +116,7 @@ def load(path: Path) -> WebConfig:
     shared = web.get("shared_profile")
     if shared is not None and shared not in profiles:
         raise ValueError("shared_profile must name a configured profile")
+    validate_delegation(delegation, profiles, shared)
     owner = private_key(
         resolve(web["owner_key_file"])
         if web.get("owner_key_file")
@@ -123,6 +138,7 @@ def load(path: Path) -> WebConfig:
     return WebConfig(
         state=state,
         profiles=profiles,
+        delegation=delegation,
         owner_key=owner,
         chat_key=chat,
         host=web.get("host", "127.0.0.1"),

@@ -1,5 +1,10 @@
 # Managed agents and the reusable conversation interface
 
+Arke's message bus and web console remain the main interface for discovery,
+messaging, transcripts, and activity. Managed agents join that interface alongside
+agents started in terminals. The conversation service and chat component also run
+independently as a standalone, persistent, browser-interactable agent.
+
 Arke has five independently usable pieces in this repository:
 
 | Piece | Code | Requires |
@@ -27,6 +32,19 @@ uv run --locked --all-extras arke-web --config agents.example.toml
 Open `http://127.0.0.1:7780`. On first startup, the app generates a private access key at
 `.local/conversations/owner.key`. Read that file locally and enter it in the browser. Keys
 are kept in the current tab's session storage, never in URLs. Locking the tab removes its key.
+
+In a shared conversation, **Unlock owner controls** accepts the owner key without
+leaving the conversation. An incorrect key leaves chat access and the draft intact.
+Owner access applies to the entire service, including private conversations and the
+dashboard. Credentials remain available across reloads and navigation between the
+dashboard and conversations in the same tab.
+
+**Lock owner controls** returns to chat access when that tab has a chat key.
+Private conversations disappear from the view; their drafts are never copied into
+the shared conversation. **Lock this tab** removes all access keys from the tab.
+Locking does not revoke a key held elsewhere or undo operations already accepted
+by the server. A native Codex or Claude subscription login is separate from these
+web access keys.
 
 Sign in using the native `claude auth login` or `codex login` flow before submitting a
 message. The app does not collect vendor credentials. It launches background CLI processes
@@ -64,8 +82,10 @@ provide a token broker or account-sharing mechanism.
 Use `shared.agent.example.toml` for a separate shared service. It has its own port setting,
 state, selected workspace, and native home. Set `shared_profile` to its container profile and
 configure a distinct `chat_key_file`. Everyone using that chat key sees one conversation.
-Chat users can send and redirect messages; only the owner can create private agents, release
-held messages or recovery pauses, resolve uncertain outcomes, and approve tools.
+Chat access permits sending and redirecting messages. Anyone who authenticates
+with the owner key can create private agents, release held messages or recovery
+pauses, resolve uncertain outcomes, and approve tools. These are credential-based
+permissions; a chat user can unlock owner controls in the same conversation.
 
 Startup validates the proposed sharing configuration before creating a fresh conversation
 and storing its shared identity. Restart reopens that exact conversation. An existing private
@@ -126,6 +146,79 @@ The default listener is loopback. To expose it on the LAN, change `host` and lis
 actual hostname/IP in `allowed_hosts`. Host and same-origin checks apply even with a valid key.
 The app does not trust forwarded headers by default. For TLS termination, an embedding server
 must configure trusted proxy handling explicitly; do not broadly trust forwarded headers.
+
+## Let managed agents create child agents
+
+Delegation is configured for each source profile and is disabled by default:
+
+```toml
+[profiles.main.delegation]
+mode = "approval"  # disabled, approval, or automatic
+profiles = ["research", "implementation"]
+max_children = 4
+```
+
+The native worker needs the MCP SDK to expose these tools. `Dockerfile.agent`
+already installs it. For a local Codex parent, include the existing `bus-tools`
+extra when installing dependencies, for example `make setup EXTRAS="web bus-tools"`.
+That extra installs tool dependencies; it does not start or require an agent bus.
+
+The listed targets must be existing container profiles with prepared workspaces
+and native homes. The reserved shared profile cannot be a target. Listing a
+profile grants the source agent access to that profile's configured environment,
+including existing workspace files and native history. Use dedicated target
+profiles when that data should be separate. Arke does not create worktrees, copy
+subscription credentials, or let agents choose executable paths or mounts.
+
+| Mode | New child request |
+|---|---|
+| `disabled` | Rejected |
+| `approval` | Saved as a paused conversation with its initial task queued |
+| `automatic` | Saved, then scheduled to execute its initial task |
+
+In approval mode, an owner opens the child, reviews its current queue, and clicks
+**Resume queue**. This starts normal queue processing; it is not approval of one
+immutable task. To reject the requested work, discard its pending tasks and then
+archive the child. Archive does not silently discard work.
+
+The child limit counts all unarchived direct children, including paused, running,
+and completed children. Only owner archive actions release capacity. A child
+created by an agent cannot create further children, even if its profile allows
+delegation for owner-created agents.
+
+Creation records the child, initial task, and request receipt together. An exact
+retry returns the same child without resuming, restoring, or duplicating it;
+reusing the request ID with different content is rejected. If execution cannot
+start after acceptance, the child remains saved and paused with an error.
+
+Eligible managed agents receive `request_agent` and `inspect_child` tools.
+`request_agent` accepts a configured profile, task, name, and stable request ID.
+`inspect_child` reports only that parent's own child's state and a bounded latest
+completed reply. Inspection does not wait for completion or schedule another turn.
+
+Children are ordinary persistent conversations. They have their own history,
+queue, and lifecycle controls, and owners can find them in the conversation list.
+Use **Refresh agents** to find children created while the page was already open.
+The chat key still opens only the designated shared conversation. Stopping or
+archiving a parent does not stop or archive its children. Restart leaves all
+conversations paused, regardless of their original delegation mode. Changing a
+source profile's mode affects new requests only; it never starts old paused
+children or removes the owner's ability to manage them.
+
+The supervisor identifies the requesting parent through its current worker
+connection. It rejects new creation after the parent starts stopping. Agents do
+not receive the owner key. The native harness can invoke the service's own
+delegation tools without a separate permission prompt; Arke still enforces the
+configured mode before creating or starting a child. Other tools retain their
+usual approval behavior.
+
+Delegation is available to Arke-managed agents, including when the conversation
+service runs without a bus. Terminal agents continue to use the existing hooks
+and messaging interface; their bus credentials do not grant child creation.
+In the combined dashboard, children join the bus and can exchange normal
+messages with terminal and managed agents. Child completion does not generate
+an automatic parent wake-up. An explicit message sent through the bus retains
+normal delivery and wake behavior, and a paused recipient stays paused.
 
 ## Stopping and archiving agents
 

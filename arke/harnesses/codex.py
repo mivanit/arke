@@ -9,6 +9,8 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from .base import (
+    SERVICE_MCP_SERVER,
+    SERVICE_MCP_TOOLS,
     Event,
     Launch,
     SubscriptionRequired,
@@ -294,6 +296,18 @@ class Codex:
             if "id" in message:
                 request_id = str(message["id"])
                 self.requests[request_id] = (message["id"], method, params)
+                if (
+                    self.launch.service_tools
+                    and SERVICE_MCP_SERVER in self.launch.mcp_servers
+                    and mcp_tool_approval(method, params)
+                    and params.get("serverName") == SERVICE_MCP_SERVER
+                    and isinstance(params["_meta"].get("tool_name"), str)
+                    and params["_meta"].get("tool_name") in SERVICE_MCP_TOOLS
+                ):
+                    # Permit only the injected policy-enforcing service call,
+                    # once. Other MCP tools still require owner approval.
+                    await self.respond(request_id, {"allow": True})
+                    continue
                 supported = mcp_tool_approval(method, params) or method in (
                     "item/commandExecution/requestApproval",
                     "item/fileChange/requestApproval",

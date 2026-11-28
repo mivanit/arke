@@ -4,15 +4,18 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Agent conversation</title>
   <link rel="stylesheet" href="/chat/chat.css">
+  <script src="/chat/auth.js"></script>
   <script type="module" src="/chat/app.js"></script>
 </head>
 <body>
-  <header><h1 id="title">Agent</h1><a id="dashboard" href="/" hidden>Arke dashboard</a><button id="lock" hidden>Lock this tab</button></header>
+  <header><h1 id="title">Agent</h1><a id="dashboard" href="/" hidden>Arke dashboard</a><button id="unlock-owner" hidden>Unlock owner controls</button><button id="lock-owner" hidden>Lock owner controls</button><button id="lock" hidden>Lock this tab</button></header>
   <main>
     <form id="login"><h2>Open the conversation</h2><label>Access key <input id="key" type="password" autocomplete="off" required></label><button>Open</button></form>
+    <form id="owner-login" hidden><h2>Unlock owner controls</h2><p>The owner key grants access to all conversations and controls in this service.</p><label>Owner key <input id="owner-key" type="password" autocomplete="off" required></label><button>Unlock</button> <button id="cancel-owner" type="button">Cancel</button><p id="owner-error" role="alert"></p></form>
     <p id="error" role="alert"></p>
     <section id="workspace" hidden>
       <aside id="agents"><label>Conversation <select id="select"></select></label>
+        <button id="refresh-agents" type="button">Refresh agents</button><p id="parent" hidden></p>
         <div id="lifecycle" hidden><label><input type="checkbox" id="show-archived"> Show archived</label><button id="archive" disabled>Archive</button><button id="restore" hidden>Restore</button></div>
         <form id="create" hidden><h2>New agent</h2><label>Name <input name="name" maxlength="100"></label><label>Workspace and harness <select name="profile" id="profiles"></select></label>
           <p>A fresh conversation in the selected directory. Files are shared with other agents using that directory.</p><button>Create agent</button></form>

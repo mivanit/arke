@@ -30,3 +30,19 @@ instructions = ""
 # [profiles.claude.mcp_servers.application]
 # command = "/absolute/path/to/python"
 # args = ["/absolute/path/to/database_tools.py"]
+
+# Managed-agent delegation is disabled by default. Configure separate container
+# target profiles before enabling it. The allowlist grants access to each target's
+# workspace and native history. It cannot include the reserved shared profile.
+# [profiles.codex.delegation]
+# mode = "approval" # disabled, approval, or automatic
+# profiles = ["research"]
+# max_children = 4 # unarchived children; owner archive releases capacity
+#
+# [profiles.research]
+# harness = "codex"
+# runner = "container"
+# image = "arke-agent:local"
+# cwd = ".local/research-workspace"
+# native_home = ".local/research-native"
+# instructions = "Investigate the assigned task and report your findings."
