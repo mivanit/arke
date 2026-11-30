@@ -13,6 +13,7 @@ bus-tools = ["mcp>=2.3,<2.4"]
 
 [project.scripts]
 arke-web = "arke.webapp:main"
+arke-access = "arke.access:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]

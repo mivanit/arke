@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
+from .access import Access, Principal
 from .execution import ExecutionContext
 from .harnesses import Adapter, Launch
 from .harnesses.base import native_data_paths, owner_native_paths
@@ -42,16 +43,21 @@ def shared_protected_paths(
     paths = list(protected)
     # Also protect the current owner's native stores used by terminal agents.
     paths.extend(owner_native_paths(Path.cwd()))
+    published = set(config.shared_profiles) | (
+        {config.shared_profile} if config.chat_key else set()
+    )
     for name, profile in config.profiles.items():
-        if name != config.shared_profile:
+        if name not in published:
             paths.extend(native_data_paths(profile))
     for old in manager.db.execute(
-        "SELECT id,profile,runner,native_home,native_roots FROM conversations c "
+        "SELECT id,profile,runner,native_home,native_roots,shared FROM conversations c "
         "WHERE (native_id IS NOT NULL OR EXISTS (SELECT 1 FROM requests r WHERE r.conversation=c.id))"
     ):
-        if old["id"] == shared:
+        # A legacy binding may have been owner-only. It is exempt only while
+        # serving that legacy conversation, never when publishing named chats.
+        if old["shared"] or (not config.named_users and old["id"] == shared):
             continue
-        if old["profile"] == config.shared_profile:
+        if old["profile"] in published:
             raise ValueError(
                 "this profile has private native history; use a fresh shared profile and dedicated native_home"
             )
@@ -78,6 +84,14 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
         not config.shared_profile or config.chat_key == config.owner_key
     ):
         raise ValueError("chat access needs a shared profile and distinct credential")
+    if config.named_users and (
+        config.owner_key or config.chat_key or config.shared_profile
+    ):
+        raise ValueError("named_users replaces legacy web keys and shared_profile")
+    if any(p not in config.profiles for p in config.shared_profiles):
+        raise ValueError("shared_profiles must name configured profiles")
+    if config.shared_profiles and not config.named_users:
+        raise ValueError("shared_profiles requires named_users")
     shared_launch = (
         config.profiles.get(config.shared_profile) if config.shared_profile else None
     )
@@ -87,6 +101,10 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
         if launch.runner not in ("local", "container"):
             raise ValueError("runner must be local or container")
         native_data_paths(launch)  # reject unused/misleading execution configuration
+    for name in config.shared_profiles:
+        validate_isolation(
+            config.profiles[name], (config.state, *config.protected_paths)
+        )
     if config.chat_key:
         assert shared_launch is not None
         validate_isolation(
@@ -99,12 +117,16 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.factory,
         delegation=config.delegation,
         shared_profile=config.shared_profile,
+        shared_profiles=config.shared_profiles,
     )
     app.state.service_running = True
     app.state.conversations = manager
     app.state.shared = None
     app.state.dashboard = None
+    app.state.access = None
     try:
+        if config.named_users:
+            app.state.access = Access(config.state / "access.sqlite3")
         protected = (config.state, *config.protected_paths)
         if config.dashboard:
             from .dashboard import Dashboard
@@ -123,7 +145,10 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
         def validate_launch(launch: Launch, context: ExecutionContext) -> Launch:
             paths = protected
-            if config.chat_key and launch is shared_launch:
+            published = (config.chat_key and launch is shared_launch) or any(
+                launch is config.profiles[p] for p in config.shared_profiles
+            )
+            if published:
                 paths = shared_protected_paths(
                     config, manager, app.state.shared or proposed_shared, paths
                 )
@@ -131,7 +156,7 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 try:
                     validate_isolation(launch, paths)
                 except ValueError as exc:
-                    if config.chat_key and launch is shared_launch:
+                    if published:
                         raise ValueError(
                             f"shared mounts must be exclusive of private native history and service state: {exc}"
                         ) from exc
@@ -172,6 +197,8 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 if app.state.dashboard:
                     await app.state.dashboard.stop()
             finally:
+                if app.state.access:
+                    app.state.access.close()
                 app.state.service_running = False
 
 
@@ -240,7 +267,37 @@ def create_app(
     async def missing(request: Request, exc: KeyError) -> Response:
         return JSONResponse({"error": "not found"}, status_code=404)
 
-    def role(request: Request, *, owner: bool = False, cid: str | None = None) -> str:
+    if config.dashboard:
+        from . import server
+        from .bus_execution import BusBusy
+
+        async def bus_error(request: Request, exc: Exception) -> Response:
+            return JSONResponse(
+                {"error": str(exc)},
+                status_code=exc.status if isinstance(exc, server.HttpError) else 503,
+            )
+
+        app.add_exception_handler(server.HttpError, bus_error)
+        app.add_exception_handler(BusBusy, bus_error)
+
+    def role(
+        request: Request,
+        *,
+        owner: bool = False,
+        cid: str | None = None,
+        permission: str = "arke.chat.read",
+    ) -> str | Principal:
+        if config.named_users:
+            principal = identity(request)
+            if not principal.allows(permission, cid):
+                raise HTTPException(403, f"permission required: {permission}")
+            if (
+                cid
+                and not app.state.conversations._row(cid)["shared"]
+                and not principal.allows("arke.chat.private", cid)
+            ):
+                raise HTTPException(403, "private conversation")
+            return principal
         headers = request.headers.getlist("authorization")
         scheme, _, token = (
             headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
@@ -286,7 +343,7 @@ def create_app(
 
     @app.get("/chat/{asset}")
     async def chat_asset(asset: str) -> Response:
-        if asset not in ("chat.js", "chat.css", "app.js", "auth.js"):
+        if asset not in ("chat.js", "chat.css", "app.js", "auth.js", "projects.js"):
             raise HTTPException(404)
         return FileResponse(assets() / asset)
 
@@ -295,44 +352,105 @@ def create_app(
     async def conversations_page() -> Response:
         return FileResponse(assets() / "chat.html", media_type="text/html")
 
-    def presented(row: dict[str, Any], access: str) -> dict[str, Any]:
+    def actor(access: str | Principal) -> dict[str, str] | None:
+        return access.actor if isinstance(access, Principal) else None
+
+    def permits(access: str | Principal, permission: str) -> bool:
+        return (
+            access.allows(permission)
+            if isinstance(access, Principal)
+            else access == "owner"
+        )
+
+    def presented(row: dict[str, Any], access: str | Principal) -> dict[str, Any]:
         dashboard = app.state.dashboard
         row["synchronizing"] = bool(dashboard and row["id"] in dashboard.pending)
-        if access != "owner":
-            row["controls"] = {
-                action: {"allowed": False, "reason": "Owner access required"}
-                for action in row["controls"]
-            }
+        for action in row["controls"]:
+            permission = "arke.agent." + (
+                "archive"
+                if action == "restore"
+                else "stop"
+                if action == "stop_now"
+                else action
+            )
+            if not permits(access, permission) or (
+                action == "stop_now" and not permits(access, "arke.agent.interrupt")
+            ):
+                row["controls"][action] = {
+                    "allowed": False,
+                    "reason": "Permission required: " + permission,
+                }
+        if isinstance(access, Principal):
+            row["permissions"] = access.capabilities()
+        row["abilities"] = {
+            "send": access == "chat" or permits(access, "arke.chat.send"),
+            "interrupt": access == "chat" or permits(access, "arke.agent.interrupt"),
+            "queue": permits(access, "arke.agent.queue"),
+            "approve": permits(access, "arke.agent.approve"),
+        }
         return row
 
     @app.get("/api/conversations")
     async def listing(
         request: Request, include_archived: bool = False
     ) -> dict[str, Any]:
-        access = role(request)
+        # Accounts may be project-only; opening a session is not itself a chat read.
+        access = (
+            role(request, permission="arke.chat.read")
+            if not config.named_users
+            else identity(request)
+        )
         manager: Conversations = app.state.conversations
         rows = manager.list_conversations(
-            include_archived=include_archived and access == "owner"
+            include_archived=include_archived and permits(access, "arke.agent.archive")
         )
         if access == "chat":
             rows = [row for row in rows if row["id"] == app.state.shared]
+        elif isinstance(access, Principal):
+            rows = [
+                row
+                for row in rows
+                if access.allows("arke.chat.read", row["id"])
+                and (row["shared"] or access.allows("arke.chat.private", row["id"]))
+            ]
         return {
             "conversations": [presented(row, access) for row in rows],
-            "role": access,
+            "role": "user" if isinstance(access, Principal) else access,
+            "user": actor(access),
+            "permissions": access.capabilities()
+            if isinstance(access, Principal)
+            else {},
             "shared": app.state.shared,
             "title": config.title,
-            "dashboard": config.dashboard,
+            "dashboard": config.dashboard
+            and permits(access, "arke.dashboard.read")
+            and permits(access, "arke.chat.private"),
+            "projects": config.dashboard and permits(access, "arke.project.read"),
             "profiles": [
                 {"id": name, "harness": p.harness, "cwd": str(p.cwd)}
                 for name, p in config.profiles.items()
+                if name in config.shared_profiles
+                or permits(access, "arke.chat.private")
             ]
-            if access == "owner"
+            if permits(access, "arke.agent.create")
             else [],
         }
 
+    def identity(request: Request) -> Principal:
+        headers = request.headers.getlist("authorization")
+        scheme, _, token = (
+            headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
+        )
+        principal = (
+            app.state.access.authenticate(token) if scheme.lower() == "bearer" else None
+        )
+        if principal is None:
+            raise HTTPException(401, "personal access token required")
+        return principal
+
     @app.post("/api/conversations")
     async def create(request: Request) -> dict[str, Any]:
-        role(request, owner=True)
+        access = role(request, owner=True, permission="arke.agent.create")
         data = await body(request)
         if (
             set(data) - {"profile", "name"}
@@ -345,8 +463,14 @@ def create_app(
             raise ValueError(
                 "the shared profile is reserved for its shared conversation"
             )
-        cid = manager.create(data["profile"], data.get("name", ""))
-        return manager.snapshot(cid)
+        if (
+            config.named_users
+            and data["profile"] not in config.shared_profiles
+            and not permits(access, "arke.chat.private")
+        ):
+            raise HTTPException(403, "private profile")
+        cid = manager.create(data["profile"], data.get("name", ""), actor=actor(access))
+        return presented(manager.snapshot(cid), access)
 
     @app.get("/api/conversations/{cid}")
     async def snapshot(cid: str, request: Request) -> dict[str, Any]:
@@ -367,24 +491,37 @@ def create_app(
 
     @app.get("/api/conversations/{cid}/events")
     async def events(cid: str, request: Request) -> Response:
-        access = role(request, cid=cid)
+        role(request, cid=cid)
         manager: Conversations = app.state.conversations
         rt = manager._rt(cid)
 
         async def stream() -> AsyncIterator[str]:
             cursor: int | None = None
+            previous: tuple[Any, ...] | None = None
             while not manager.closed:
                 changed = rt.changed
-                snapshot = presented(manager.snapshot(cid, history_limit=0), access)
-                for field in ("history", "has_earlier", "history_mode"):
-                    snapshot.pop(field)
-                tail = manager.history_tail(cid)
-                if cursor is None or tail != cursor:
-                    snapshot.update(manager.history_page(cid, after=cursor or 0))
-                    cursor = tail
-                yield f"id: {snapshot['revision']}\nevent: snapshot\ndata: {json.dumps(snapshot)}\n\n"
                 try:
-                    await asyncio.wait_for(changed.wait(), 15)
+                    current = role(request, cid=cid)
+                except HTTPException:
+                    yield "event: access_revoked\ndata: {}\n\n"
+                    return
+                signature = (rt.generation, rt.revision, current)
+                if signature != previous:
+                    previous = signature
+                    snapshot = presented(
+                        manager.snapshot(cid, history_limit=0), current
+                    )
+                    for field in ("history", "has_earlier", "history_mode"):
+                        snapshot.pop(field)
+                    tail = manager.history_tail(cid)
+                    if cursor is None or tail != cursor:
+                        snapshot.update(manager.history_page(cid, after=cursor or 0))
+                        cursor = tail
+                    yield f"id: {snapshot['revision']}\nevent: snapshot\ndata: {json.dumps(snapshot)}\n\n"
+                try:
+                    await asyncio.wait_for(
+                        changed.wait(), 1 if config.named_users else 15
+                    )
                     await asyncio.sleep(
                         0.05
                     )  # coalesce token bursts; no per-viewer queue
@@ -399,8 +536,10 @@ def create_app(
 
     @app.post("/api/conversations/{cid}/messages")
     async def submit(cid: str, request: Request) -> dict[str, Any]:
-        role(request, cid=cid)
+        access = role(request, cid=cid, permission="arke.chat.send")
         data = await body(request)
+        if config.named_users and data.get("interrupt"):
+            role(request, cid=cid, permission="arke.agent.interrupt")
         if (
             set(data) - {"request_id", "text", "interrupt", "target"}
             or type(data.get("interrupt", False)) is not bool
@@ -412,6 +551,7 @@ def create_app(
             data.get("text"),
             redirect=data.get("interrupt", False),
             target=data.get("target"),
+            actor=actor(access),
         )
 
     @app.post("/api/conversations/{cid}/stop")
@@ -419,9 +559,14 @@ def create_app(
     @app.post("/api/conversations/{cid}/archive")
     @app.post("/api/conversations/{cid}/restore")
     async def lifecycle(cid: str, request: Request) -> Response:
-        role(request, owner=True, cid=cid)
-        data = await body(request)
         action = request.url.path.rsplit("/", 1)[-1]
+        access = role(
+            request,
+            owner=True,
+            cid=cid,
+            permission="arke.agent." + ("archive" if action == "restore" else action),
+        )
+        data = await body(request)
         allowed = (
             {"expected_control", "mode", "expected_active"}
             if action == "stop"
@@ -433,6 +578,8 @@ def create_app(
             )
         manager: Conversations = app.state.conversations
         if action == "stop":
+            if config.named_users and data.get("mode") == "now":
+                role(request, cid=cid, permission="arke.agent.interrupt")
             if (
                 data.get("mode") not in ("after_turn", "now")
                 or "expected_active" not in data
@@ -450,6 +597,8 @@ def create_app(
             )
         else:
             getattr(manager, action)(cid, expected=data["expected_control"])
+        if human := actor(access):
+            manager.audit(cid, action, human, mode=data.get("mode"))
         dashboard = app.state.dashboard
         if dashboard:
             dashboard.pending[cid] = manager.control_token(cid)
@@ -458,13 +607,13 @@ def create_app(
             except Exception:  # noqa: BLE001 — durable intent survives a failed bus publication
                 return JSONResponse(
                     {
-                        "conversation": presented(manager.snapshot(cid), "owner"),
+                        "conversation": presented(manager.snapshot(cid), access),
                         "synchronizing": True,
                         "message": "Saved. Bus synchronization is pending; the service will retry.",
                     },
                     status_code=202,
                 )
-        row = presented(manager.snapshot(cid), "owner")
+        row = presented(manager.snapshot(cid), access)
         return JSONResponse(
             {"conversation": row, "synchronizing": row["synchronizing"]},
             status_code=202 if row["synchronizing"] else 200,
@@ -474,7 +623,7 @@ def create_app(
     async def queued(
         cid: str, rid: str, action: str, request: Request
     ) -> dict[str, bool]:
-        role(request, owner=True, cid=cid)
+        access = role(request, owner=True, cid=cid, permission="arke.agent.queue")
         manager: Conversations = app.state.conversations
         if action == "discard":
             manager.discard(cid, rid)
@@ -482,25 +631,177 @@ def create_app(
             manager.resolve(cid, rid)
         else:
             raise HTTPException(404)
+        if human := actor(access):
+            manager.audit(cid, action, human, request_id=rid)
         return {"ok": True}
 
     @app.post("/api/conversations/{cid}/approvals/{aid}")
     async def approve(cid: str, aid: str, request: Request) -> dict[str, bool]:
-        role(request, owner=True, cid=cid)
+        access = role(request, owner=True, cid=cid, permission="arke.agent.approve")
         data = await body(request)
         if set(data) - {"allow", "answers"} or (
             "allow" in data and type(data["allow"]) is not bool
         ):
             raise ValueError("invalid approval response")
-        await app.state.conversations.answer(cid, aid, data)
+        manager = app.state.conversations
+        if human := actor(access):
+            manager.audit(
+                cid, "approval-attempt", human, approval_id=aid, allow=data.get("allow")
+            )
+        await manager.answer(cid, aid, data)
+        if human := actor(access):
+            manager.audit(cid, "approval-delivered", human, approval_id=aid)
         return {"ok": True}
+
+    def legacy_authorize(request: Request) -> dict[str, str]:
+        access = identity(request)
+        path = request.url.path
+        # Full bus views include private agent metadata. Give them explicitly;
+        # ordinary members use the bounded project/chat APIs instead.
+        required = {"arke.dashboard.read", "arke.chat.private"}
+        if request.method == "GET" and path in {
+            "/agents",
+            "/roster",
+            "/projects",
+            "/log",
+            "/resolve",
+            "/events",
+            "/machine",
+        }:
+            pass
+        elif request.method == "GET" and (
+            path in {"/git", "/fileinfo", "/filesizes", "/horatio/history"}
+            or path.startswith("/agents/")
+        ):
+            required.add("arke.host.read")
+        elif request.method == "POST" and path == "/send":
+            required.add("arke.project.send")
+        elif request.method == "POST" and path == "/color":
+            required.add("arke.project.manage")
+        else:
+            raise HTTPException(
+                403, "this endpoint is reserved for machine credentials"
+            )
+        for permission in required:
+            if not access.allows(permission):
+                raise HTTPException(403, "permission required: " + permission)
+        return access.actor
+
+    @app.get("/api/projects")
+    async def projects(request: Request) -> dict[str, Any]:
+        role(request, owner=True, permission="arke.project.read")
+        dashboard = app.state.dashboard
+        if dashboard is None:
+            raise HTTPException(404)
+
+        def read() -> dict[str, Any]:
+            with dashboard.bus.cond:
+                role(request, owner=True, permission="arke.project.read")
+                return {
+                    "projects": [
+                        p
+                        for p in dashboard.bus.project_tree()
+                        if p["path"] in dashboard.bus.declared_projects
+                    ]
+                }
+
+        return await dashboard.execution.call(read)
+
+    @app.post("/api/projects")
+    async def declare_project(request: Request) -> dict[str, bool]:
+        role(request, owner=True, permission="arke.project.manage")
+        data = await body(request)
+        if set(data) != {"path"} or not isinstance(data["path"], str):
+            raise ValueError("supply a project path")
+        dashboard = app.state.dashboard
+        if dashboard is None:
+            raise HTTPException(404)
+
+        def declare() -> dict[str, bool]:
+            with dashboard.bus.cond:
+                role(request, owner=True, permission="arke.project.manage")
+                dashboard.bus.declare_project(data["path"], auto_join=False)
+                return {"ok": True}
+
+        return await dashboard.execution.call(declare)
+
+    @app.get("/api/project-messages")
+    async def project_history(
+        request: Request, project: str, before: int = 0, since: int = 0
+    ) -> dict[str, Any]:
+        role(request, owner=True, permission="arke.project.read")
+        dashboard = app.state.dashboard
+        if dashboard is None:
+            raise HTTPException(404)
+
+        def read() -> dict[str, Any]:
+            with dashboard.bus.cond:
+                role(request, owner=True, permission="arke.project.read")
+                if project not in dashboard.bus.declared_projects:
+                    raise HTTPException(404)
+                messages = dashboard.bus.log_view(
+                    {
+                        "project": project,
+                        "scope": "room",
+                        "before": str(before),
+                        "since": str(since),
+                        "limit": "100",
+                    }
+                )
+                return {
+                    "messages": [
+                        {
+                            k: v
+                            for k, v in m.items()
+                            if k in {"id", "ts", "from", "text", "author"}
+                        }
+                        for m in messages
+                    ]
+                }
+
+        return await dashboard.execution.call(read)
+
+    @app.post("/api/project-messages")
+    async def project_send(request: Request) -> dict[str, Any]:
+        role(request, owner=True, permission="arke.project.send")
+        data = await body(request)
+        if (
+            set(data) != {"project", "text", "request_id"}
+            or not isinstance(data["project"], str)
+            or not isinstance(data["request_id"], str)
+            or not data["request_id"]
+        ):
+            raise ValueError("supply project, text and a stable request_id")
+        dashboard = app.state.dashboard
+        if dashboard is None:
+            raise HTTPException(404)
+
+        def send() -> dict[str, Any]:
+            with dashboard.bus.cond:
+                access = role(request, owner=True, permission="arke.project.send")
+                if data["project"] not in dashboard.bus.declared_projects:
+                    raise HTTPException(404)
+                return dashboard.bus.send(
+                    "human",
+                    {
+                        "to": [data["project"]],
+                        "text": data["text"],
+                        "request_id": data["request_id"],
+                        "via": "console",
+                    },
+                    actor=actor(access),
+                )
+
+        return await dashboard.execution.call(send)
 
     @app.api_route("/{path:path}", methods=["GET", "POST"])
     async def legacy(path: str, request: Request) -> Response:
         dashboard = app.state.dashboard
         if dashboard is None:
             raise HTTPException(404)
-        return await dashboard.request(request, role, body)
+        return await dashboard.request(
+            request, role, body, legacy_authorize if config.named_users else None
+        )
 
     return app
 

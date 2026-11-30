@@ -77,6 +77,12 @@ Technical subscription support is separate from whether a personal plan permits 
 service for several people. Review the provider's terms for that deployment. Arke does not
 provide a token broker or account-sharing mechanism.
 
+## Multiple human users
+
+For individual tokens, permission groups, shared conversations, and project chat, see
+[MULTIPLAYER.md](MULTIPLAYER.md). Named mode works with this same standalone component
+and the full dashboard. The owner/chat-key setup below remains supported as legacy mode.
+
 ## Share a standalone, persistent, browser-interactable agent
 
 Use `shared.agent.example.toml` for a separate shared service. It has its own port setting,

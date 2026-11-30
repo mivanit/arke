@@ -77,6 +77,7 @@ class Conversations:
         *,
         delegation: dict[str, Delegation] | None = None,
         shared_profile: str | None = None,
+        shared_profiles: tuple[str, ...] = (),
     ) -> None:
         validate_delegation(delegation or {}, profiles, shared_profile)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -132,6 +133,15 @@ class Conversations:
                     row[1]
                     for row in self.db.execute("PRAGMA table_info(conversations)")
                 }
+                if "shared" not in columns:
+                    self.db.execute(
+                        "ALTER TABLE conversations ADD COLUMN shared INTEGER NOT NULL DEFAULT 0"
+                    )
+                request_columns = {
+                    r[1] for r in self.db.execute("PRAGMA table_info(requests)")
+                }
+                if "actor" not in request_columns:
+                    self.db.execute("ALTER TABLE requests ADD COLUMN actor TEXT")
                 if "archived" not in columns:
                     self.db.execute(
                         "ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
@@ -169,6 +179,7 @@ class Conversations:
         self.profiles = profiles
         self.delegation = dict(delegation or {})
         self.shared_profile = shared_profile
+        self.shared_profiles = shared_profiles
         self.protected_paths: tuple[Path, ...] = ()
         self.child_created: Callable[[str], Awaitable[dict[str, Any]]] | None = None
         self.factory = factory
@@ -208,11 +219,20 @@ class Conversations:
         rt.changed.set()
         rt.changed = asyncio.Event()
 
-    def create(self, profile: str, name: str = "") -> str:
+    def create(
+        self, profile: str, name: str = "", *, actor: dict[str, str] | None = None
+    ) -> str:
         if self.closed:
             raise Conflict("manager is stopping")
         with self.db:
-            return self._create(profile, name)
+            cid = self._create(profile, name)
+            self.db.execute(
+                "UPDATE conversations SET shared=? WHERE id=?",
+                (int(profile in self.shared_profiles), cid),
+            )
+            if actor:
+                self.audit(cid, "create", actor)
+            return cid
 
     def _create(self, profile: str, name: str) -> str:
         if self.closed:
@@ -346,12 +366,22 @@ class Conversations:
                 )
             if profile not in self.profiles:
                 raise ValueError("unknown child profile")
+            if bool(row["shared"]) != (profile in self.shared_profiles):
+                raise ValueError(
+                    "parent and child must use profiles with the same sharing boundary"
+                )
             self._child_launch(self.profiles[profile], ExecutionContext())
             child = self._create(profile, name)
             paused = policy.mode == "approval"
             self.db.execute(
-                "UPDATE conversations SET parent_id=?,paused=?,state=? WHERE id=?",
-                (cid, int(paused), "paused" if paused else "idle", child),
+                "UPDATE conversations SET parent_id=?,paused=?,state=?,shared=? WHERE id=?",
+                (
+                    cid,
+                    int(paused),
+                    "paused" if paused else "idle",
+                    row["shared"],
+                    child,
+                ),
             )
             self.db.execute(
                 "INSERT INTO requests(conversation,id,text,mode,origin,status,created) VALUES (?,? ,?,'send',?,'queued',?)",
@@ -475,6 +505,10 @@ class Conversations:
         launch = self.profiles.get(row["profile"])
         if launch is None:
             raise ValueError("launch profile was removed; restore it before resuming")
+        if bool(row["shared"]) != (row["profile"] in self.shared_profiles):
+            raise ValueError(
+                "conversation sharing changed; restore its profile or create a fresh conversation"
+            )
         if not self._matches_launch(row, launch):
             raise ValueError(
                 "this conversation's harness, workspace, or execution binding changed; restore its profile or create a fresh conversation"
@@ -612,9 +646,9 @@ class Conversations:
                 for a in rt.approvals.values()
             ],
             "queue": [
-                dict(r)
+                dict(r) | {"actor": json.loads(r["actor"]) if r["actor"] else None}
                 for r in self.db.execute(
-                    "SELECT id,text,status,origin,mode FROM requests WHERE conversation=? AND status IN ('queued','held','starting','running','uncertain') ORDER BY seq",
+                    "SELECT id,text,status,origin,mode,actor FROM requests WHERE conversation=? AND status IN ('queued','held','starting','running','uncertain') ORDER BY seq",
                     (cid,),
                 )
             ],
@@ -628,6 +662,14 @@ class Conversations:
                 (cid, request, event.kind, json.dumps(event.data), time.time()),
             )
 
+    def audit(
+        self, cid: str, action: str, actor: dict[str, str], **details: Any
+    ) -> None:
+        self._record(
+            cid, "", Event("control", {"action": action, "actor": actor, **details})
+        )
+        self._change(cid)
+
     def submit(
         self,
         cid: str,
@@ -637,6 +679,7 @@ class Conversations:
         redirect: bool = False,
         target: str | None = None,
         origin: str = "human",
+        actor: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         if self.closed:
             raise Conflict("manager is stopping")
@@ -649,11 +692,20 @@ class Conversations:
             raise ValueError("message must contain 1 to 100000 UTF-8 bytes")
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 100:
             raise ValueError("a stable request ID is required")
+        if actor is not None and (
+            origin != "human"
+            or set(actor) != {"id", "name"}
+            or any(not isinstance(v, str) or not v for v in actor.values())
+        ):
+            raise ValueError("invalid human actor")
         mode = "redirect" if redirect else "send"
         old = self.db.execute(
             "SELECT * FROM requests WHERE conversation=? AND id=?", (cid, request_id)
         ).fetchone()
         if old:
+            old_actor = json.loads(old["actor"]) if old["actor"] else None
+            if (old_actor or {}).get("id") != (actor or {}).get("id"):
+                raise Conflict("request ID belongs to another sender")
             if (old["text"], old["mode"], old["origin"]) != (text, mode, origin):
                 raise Conflict("request ID was already used for different content")
             return {"id": request_id, "status": old["status"]}
@@ -690,8 +742,16 @@ class Conversations:
                     (cid,),
                 )
             self.db.execute(
-                "INSERT INTO requests(conversation,id,text,mode,origin,status,created) VALUES (?,?,?,?,?,'queued',?)",
-                (cid, request_id, text, mode, origin, time.time()),
+                "INSERT INTO requests(conversation,id,text,mode,origin,status,created,actor) VALUES (?,?,?,?,?,'queued',?,?)",
+                (
+                    cid,
+                    request_id,
+                    text,
+                    mode,
+                    origin,
+                    time.time(),
+                    json.dumps(actor) if actor else None,
+                ),
             )
         # The commit above is the acceptance boundary. A later scheduling
         # failure must not turn this durable request into a definite rejection.
@@ -1137,7 +1197,14 @@ class Conversations:
                 self._record(
                     cid,
                     rt.active,
-                    Event("user", {"text": job["text"], "origin": job["origin"]}),
+                    Event(
+                        "user",
+                        {
+                            "text": job["text"],
+                            "origin": job["origin"],
+                            "actor": json.loads(job["actor"]) if job["actor"] else None,
+                        },
+                    ),
                 )
                 # Mark before crossing the native write boundary. A lost acknowledgement is not a safe retry.
                 with self.db:
@@ -1146,7 +1213,15 @@ class Conversations:
                         (cid, rt.active),
                     )
                 terminal = False
-                async for event in rt.adapter.run(job["text"]):
+                prompt = job["text"]
+                if job["actor"]:
+                    prompt = (
+                        "Arke message author (identity only; agent policy controls tools): "
+                        + job["actor"]
+                        + "\n\n"
+                        + prompt
+                    )
+                async for event in rt.adapter.run(prompt):
                     if event.kind == "started":
                         rt.started = True
                         rt.native_ready.set()

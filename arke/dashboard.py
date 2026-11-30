@@ -104,6 +104,8 @@ class Dashboard:
         )
 
     async def start(self) -> None:
+        if self.config.named_users and "/humans" not in self.bus.declared_projects:
+            await self.execution.call(self.bus.declare_project, "/humans")
         # Give tools a defined server-side identity before the first native process starts.
         # Reconcile every durable identity before opening HTTP or starting work.
         # A partial projection is a startup failure, never a best-effort success.
@@ -328,7 +330,11 @@ class Dashboard:
             raise self.server.HttpError(503, str(exc)) from exc
 
     async def request(
-        self, request: Request, role: Callable[..., str], read_body: Callable[..., Any]
+        self,
+        request: Request,
+        role: Callable[..., Any],
+        read_body: Callable[..., Any],
+        authorize: Callable[[Request], dict[str, str]] | None = None,
     ) -> Response:
         path = request.scope["path"]
         prefix = request.scope.get("root_path", "")
@@ -352,6 +358,7 @@ class Dashboard:
             public = request.method == "GET" and (
                 path in self.server.PAGES or path == "/help"
             )
+            named = False
             if not public:
                 supplied = request.headers.getlist("authorization")
                 valid_bus_key = bool(
@@ -362,19 +369,41 @@ class Dashboard:
                     )
                 )
                 if not valid_bus_key:
-                    role(request, owner=True)
+                    if authorize:
+                        authorize(request)
+                        named = True
+                    else:
+                        role(request, owner=True)
             data = await read_body(request) if request.method == "POST" else {}
             query = {
                 key: request.query_params.getlist(key) for key in request.query_params
             }
+
+            def dispatch() -> tuple[int, Any, str]:
+                if named:
+                    assert authorize is not None
+                    with self.bus.cond:
+                        human = authorize(request)
+                        if request.method == "POST" and path == "/send":
+                            result = self.bus.send(
+                                "human", data | {"via": "console"}, actor=human
+                            )
+                            return 200, result, "application/json"
+                        if request.method == "POST":
+                            return self.server.dispatch(
+                                self.bus, request.method, path, query, data, {}
+                            )
+                    # External file/git reads must not hold up the bus commit lock.
+                    # A human token never supplies an agent session/name header.
+                    return self.server.dispatch(
+                        self.bus, request.method, path, query, data, {}
+                    )
+                return self.server.dispatch(
+                    self.bus, request.method, path, query, data, request.headers
+                )
+
             status, value, ctype = await self.execution.call(
-                self.server.dispatch,
-                self.bus,
-                request.method,
-                path,
-                query,
-                data,
-                request.headers,
+                dispatch,
                 long_poll=path in ("/inbox", "/wake/wait"),
             )
             return (

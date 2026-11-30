@@ -25,6 +25,7 @@ h1 { font-size: 14px; font-weight: 600; overflow: hidden; white-space: nowrap; t
 .header-actions { display: flex; gap: 8px; align-items: center; font-size: 12px; }
 .header-actions button { border-color: transparent; background: transparent; padding: 7px 9px; color: var(--muted); }
 .header-actions button:hover { background: var(--soft); color: var(--ink); }
+#identity { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #dashboard { margin-right: 8px; } #sidebar-toggle { display: none; }
 main { padding: 20px; max-width: 1600px; margin: auto; }
 #workspace { display: grid; grid-template-columns: 238px minmax(0, 1fr); gap: 20px; height: calc(100dvh - 108px); min-height: 520px; }
@@ -55,7 +56,8 @@ form p { color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: 
 }
 @media (max-width: 760px) {
   .app-header { padding: 10px 14px; gap: 6px 10px; height: 100px; flex-wrap: wrap; } .brand { display: none; }
-  .header-actions { gap: 0; flex-basis: 100%; justify-content: flex-end; } #dashboard { margin-right: 4px; }
+  .header-actions { gap: 0; flex-basis: 100%; justify-content: flex-end; } #identity { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#dashboard { margin-right: 4px; }
   main { padding: 10px; } #workspace { grid-template-columns: minmax(0, 1fr); height: calc(100dvh - 120px); min-height: 420px; gap: 0; }
   #sidebar-toggle:not([hidden]) { display: block; font-size: 12px; }
   #agents { display: none; position: absolute; top: 100px; left: 0; z-index: 5; width: min(320px, 90vw); height: calc(100dvh - 100px); padding: 22px; background: var(--surface); border-right: 1px solid var(--line); box-shadow: 10px 8px 40px #10182826; }

@@ -201,6 +201,7 @@ LIMITS: dict[str, tuple[int, float]] = {
     "dm": (20, 60),
     "project": (6, 600),
     "broadcast": (3, 3600),
+    "human": (60, 60),
 }
 USAGE_FIELDS: tuple[str, ...] = ("model", "effort", "tokens", "context", "window")
 MODES: tuple[str, ...] = ("notify", "board")
@@ -415,6 +416,7 @@ class Bus:
         self.left: dict[
             str, list[str]
         ] = {}  # sid -> process tokens it has left (takeover, or resumed elsewhere)
+        self.declared_projects: dict[str, dict[str, bool]] = {}
         self.messages: list[Message] = []
         self.next_id: int = 1
         self.sends: dict[str, list[float]] = collections.defaultdict(
@@ -440,6 +442,7 @@ class Bus:
             self.colors = saved.get("colors", {})
             self.retired = saved.get("retired", {})
             self.left = saved.get("left", {})
+            self.declared_projects = saved.get("declared_projects", {})
             print(
                 f"loaded {len(self.agents)} agents, {len(self.messages)} messages",
                 flush=True,
@@ -492,6 +495,7 @@ class Bus:
             "retired": dict(self.retired),
             "left": {sid: list(tokens) for sid, tokens in self.left.items()},
             "colors": dict(self.colors),
+            "declared_projects": copy.deepcopy(self.declared_projects),
             "sends": copy.copy(self.sends),
             "refs": refs,
             "messages": list(self.messages),
@@ -504,7 +508,15 @@ class Bus:
             a.clear()
             a.update(state["agents"][sid])
         self.agents = state["refs"]
-        for key in ("retired", "left", "colors", "sends", "messages", "next_id"):
+        for key in (
+            "retired",
+            "left",
+            "colors",
+            "sends",
+            "messages",
+            "next_id",
+            "declared_projects",
+        ):
             setattr(self, key, state[key])
 
     @contextmanager
@@ -524,7 +536,14 @@ class Bus:
                 if self.dirty:
                     state: dict[str, Any] = {
                         k: getattr(self, k)
-                        for k in ("messages", "next_id", "colors", "retired", "left")
+                        for k in (
+                            "messages",
+                            "next_id",
+                            "colors",
+                            "retired",
+                            "left",
+                            "declared_projects",
+                        )
                     }
                     state["agents"] = {
                         sid: {k: v for k, v in a.items() if k not in VOLATILE}
@@ -808,6 +827,21 @@ class Bus:
         if token and token not in self.left.setdefault(sid, []):
             self.left[sid].append(token)
 
+    def declare_project(self, project: str, *, auto_join: bool = False) -> None:
+        if not PROJECT_RE.fullmatch(project):
+            raise HttpError(400, "invalid project path")
+        with self.change(messages_changed=False):
+            self.declared_projects[project] = {"auto_join": auto_join}
+            self.record("project-declared", project=project, auto_join=auto_join)
+            self.save()
+
+    def auto_join(self, project: str) -> bool:
+        return all(
+            policy.get("auto_join", True)
+            for path, policy in self.declared_projects.items()
+            if under(project, path)
+        )
+
     def resolve(self, to: list[str], sender: str) -> dict[str, Any]:
         """Expand recipients under cond, without external I/O (the same rule /send uses)."""
         reach: dict[str, None] = {}  # ordered set
@@ -849,6 +883,8 @@ class Bus:
                 ]
                 if hit:
                     reach.update(dict.fromkeys(hit))
+                elif t in self.declared_projects:
+                    pass  # A durable room can accept posts with no agent recipients.
                 elif any(
                     under(p, t)
                     for a in self.agents.values()
@@ -1083,7 +1119,7 @@ class Bus:
                 a["default_project"] = (
                     f"/{repo}"  # once: an agent may leave it later and it won't come back
                 )
-                if not a["projects"]:
+                if not a["projects"] and self.auto_join(f"/{repo}"):
                     a["projects"][f"/{repo}"] = True
                     self.record(
                         "project",
@@ -1238,7 +1274,7 @@ class Bus:
         repo: str = clean(body.get("repo") or "", 40)
         if repo and not a.get("default_project"):
             a["default_project"] = f"/{repo}"
-            if not a["projects"]:
+            if not a["projects"] and self.auto_join(f"/{repo}"):
                 a["projects"][f"/{repo}"] = True
         self.record(
             "join",
@@ -1512,7 +1548,16 @@ class Bus:
         sid: str = "",
         tmux: str = "",
         helper: str = "",
+        actor: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        if actor is not None and (
+            sender != "human"
+            or sid
+            or helper
+            or set(actor) != {"id", "name"}
+            or any(not isinstance(v, str) or not v for v in actor.values())
+        ):
+            raise HttpError(400, "invalid trusted human actor")
         recipients: Any | None = body.get("to")
         if not isinstance(recipients, list) or any(
             not isinstance(t, str) for t in recipients
@@ -1555,6 +1600,8 @@ class Bus:
                 if src is not None
                 else "human"
             )
+            if actor:
+                owner = "user:" + actor["id"]
             if helper:
                 owner = hashlib.sha256(json.dumps([sid, helper]).encode()).hexdigest()
             fingerprint: str = hashlib.sha256(
@@ -1630,7 +1677,10 @@ class Bus:
                         for x in stuck
                     ),
                 )
-            if not r["reach"]:
+            if not r["reach"] and not any(
+                t["kind"] == "project" and t["name"] in self.declared_projects
+                for t in r["to"]
+            ):
                 raise HttpError(400, "nobody else would receive this")
             if not r["has_project"]:
                 mode = "notify"  # DMs are always delivered
@@ -1639,6 +1689,8 @@ class Bus:
             # counted per session, so renaming doesn't reset it; a parent's helpers share their own budget:
             # a chatty helper must not use up its parent's sends
             base: str = src["sid"] if src is not None else sender
+            if actor:
+                base = "user:" + actor["id"]
             bucket: str = f"{base}|helper" if helper else base
             for t in r["to"]:
                 kind: str = {
@@ -1651,7 +1703,7 @@ class Bus:
                     kind
                 )
             for key, kind in limits.items():
-                self.rate_limit(key, kind)
+                self.rate_limit(key, "human" if actor else kind)
             m: Message = {
                 "id": self.next_id,
                 "ts": time.time(),
@@ -1670,6 +1722,8 @@ class Bus:
                 "branch": src.get("branch", "") if src else "",
                 "projects": list(src["projects"]) if src else [],
             }
+            if actor:
+                m["author"] = dict(actor)
             if request_id:
                 m |= {
                     "request_id": request_id,
@@ -1836,6 +1890,12 @@ class Bus:
                 if m["id"] >= before:
                     continue
                 if agent and not (m["from"] in aliases or aliases & set(m["reach"])):
+                    continue
+                if project and q.get("scope") == "room":
+                    if any(
+                        t["kind"] == "project" and t["name"] == project for t in m["to"]
+                    ):
+                        out.append(m)
                     continue
                 if project:
                     to_project: bool = any(
@@ -2779,7 +2839,7 @@ class Bus:
     def project_tree(self) -> list[dict[str, Any]]:
         with self.cond:
             agents = [a for a in self.agents.values() if not a.get("managed_archived")]
-            paths: set[str] = set()
+            paths: set[str] = set(self.declared_projects)
             for a in agents:
                 for p in a["projects"]:
                     parts: list[str] = p.split("/")[1:]

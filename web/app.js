@@ -1,28 +1,31 @@
 import './chat.js';
+import './projects.js';
 
 const $ = id => document.getElementById(id);
 let info, selected, loading = 0, authAttempt = 0;
 let request = ArkeAuth.bind();
 const chat = document.querySelector('arke-chat');
+const room = document.querySelector('arke-projects');
+const can = node => info?.role === 'owner' || !!info?.permissions?.[node];
 function closeSidebar() { document.body.removeAttribute('data-sidebar-open'); $('sidebar-toggle').setAttribute('aria-expanded', 'false'); }
 function profileDescription() {
   const profile = info?.profiles.find(p => p.id === $('profiles').value);
   $('profile-description').textContent = profile ? `Workspace: ${profile.cwd}. Agents in this workspace share files.` : 'A new conversation in the selected workspace.';
 }
 function controls(snapshot = chat.snapshot) {
-  const owner = info?.role === 'owner';
-  $('lifecycle').hidden = !owner;
-  $('unlock-owner').hidden = !info || owner;
+  const owner = info?.role === 'owner', operator = can('arke.agent.archive');
+  $('lifecycle').hidden = !operator;
+  $('unlock-owner').hidden = !info || owner || info.role === 'user';
   $('lock-owner').hidden = !owner;
   for (const action of ['archive', 'restore']) {
     const control = snapshot?.controls?.[action];
-    $(action).hidden = !owner || (action === 'archive' ? !!snapshot?.archived : !snapshot?.archived);
+    $(action).hidden = !operator || (action === 'archive' ? !!snapshot?.archived : !snapshot?.archived);
     $(action).disabled = !control?.allowed || chat.controlling;
     $(action).title = control?.reason || '';
   }
   const parent = snapshot?.parent_id || info?.conversations.find(c => c.id === selected)?.parent_id;
-  $('parent').replaceChildren(); $('parent').hidden = !owner || !parent;
-  if (owner && parent) {
+  $('parent').replaceChildren(); $('parent').hidden = !parent || !info?.conversations.some(c => c.id === parent);
+  if (parent && !$('parent').hidden) {
     $('parent').append('Created by another agent. ');
     const button = document.createElement('button'); button.textContent = 'Open parent';
     button.onclick = () => load(parent).catch(showError);
@@ -38,7 +41,7 @@ function select(id, reconnect = false) {
   loading++; // Invalidate list/deep-link reads from the previous selection.
   selected = id;
   history.replaceState(null, '', location.pathname + (id ? '#' + encodeURIComponent(id) : ''));
-  chat.open({ id, request, owner: info?.role === 'owner', preserveDraft });
+  chat.open({ id, request, owner: info?.role === 'owner', viewer: info?.user, preserveDraft });
   controls();
 }
 async function load(preferred, supplied, reconnect = false) {
@@ -49,7 +52,7 @@ async function load(preferred, supplied, reconnect = false) {
   });
   if (generation !== loading) return;
   const candidate = preferred || selected || decodeURIComponent(location.hash.slice(1));
-  if (candidate && !next.conversations.some(c => c.id === candidate) && next.role === 'owner') {
+  if (candidate && !next.conversations.some(c => c.id === candidate) && (next.role === 'owner' || next.permissions?.['arke.agent.archive'])) {
     try {
       const row = await reading('/api/conversations/' + encodeURIComponent(candidate));
       if (generation !== loading) return;
@@ -57,9 +60,11 @@ async function load(preferred, supplied, reconnect = false) {
     } catch (error) { if (generation !== loading) return; if (error.status !== 404) throw error; }
   }
   if (generation !== loading) return;
+  const identityChanged = info?.user?.id !== next.user?.id;
   info = next;
+  if (identityChanged) { selected = undefined; reconnect = true; }
   $('title').textContent = info.title;
-  $('dashboard').hidden = !info.dashboard || info.role !== 'owner';
+  $('dashboard').hidden = !info.dashboard;
   $('agents').hidden = !!info.shared && info.role !== 'owner';
   $('sidebar-toggle').hidden = $('agents').hidden;
   $('workspace').style.gridTemplateColumns = $('agents').hidden ? '1fr' : '';
@@ -70,9 +75,14 @@ async function load(preferred, supplied, reconnect = false) {
   $('profiles').replaceChildren(...profiles.map(p => new Option(`${p.id} · ${p.harness}`, p.id)));
   if (profiles.some(p => p.id === previousProfile)) $('profiles').value = previousProfile;
   profileDescription();
-  $('create').hidden = info.role !== 'owner' || !profiles.length;
+  $('create').hidden = !can('arke.agent.create') || !profiles.length;
+  $('identity').textContent = info.user ? 'Signed in as ' + info.user.name : '';
+  $('project-toggle').hidden = !info.projects;
+  if (!info.projects) { room.hidden = true; room.open({ request, enabled: false }); }
+  else if (!room.hidden) room.open({ request, enabled: true, user: info.user, canSend: can('arke.project.send') });
   $('login').hidden = true; $('workspace').hidden = false; $('lock').hidden = false; $('error').textContent = '';
   select(info.conversations.some(c => c.id === candidate) ? candidate : info.shared || info.conversations[0]?.id, reconnect);
+  if (!room.hidden) { chat.hidden = true; $('no-conversation').hidden = true; }
   controls();
 }
 function showError(error) { $('error').textContent = error.message; }
@@ -83,6 +93,7 @@ function cancelOwner() {
 function clearView() {
   loading++; selected = undefined; info = undefined;
   chat.open({ id: null, request }); chat.hidden = true;
+  room.open({ request, enabled: false }); room.hidden = true; $('project-toggle').hidden = true; $('identity').textContent = '';
   $('workspace').hidden = true; $('login').hidden = false; $('lock').hidden = true;
   $('sidebar-toggle').hidden = true; closeSidebar();
   $('dashboard').hidden = true; $('select').replaceChildren(); $('profiles').replaceChildren();
@@ -97,7 +108,7 @@ async function authenticate(candidate, ownerOnly = false) {
     const next = await reading('/api/conversations');
     if (attempt !== authAttempt) return;
     if (ownerOnly && next.role !== 'owner') throw new Error('Owner key required.');
-    if (!['owner', 'chat'].includes(next.role)) throw new Error('Conversation access required.');
+    if (!['owner', 'chat', 'user'].includes(next.role)) throw new Error('Conversation access required.');
     ArkeAuth.use(candidate, next.role); request = reading;
     $('key').value = ''; $('owner-key').value = ''; $('owner-login').hidden = true;
     await load(undefined, next, true);
@@ -111,6 +122,10 @@ chat.addEventListener('lifecycle-change', event => {
   if (event.detail.id !== selected) return;
   const snapshot = event.detail.snapshot;
   controls(snapshot);
+  if (info?.role === 'user' && snapshot.permissions && JSON.stringify(info.permissions) !== JSON.stringify(snapshot.permissions)) {
+    info.permissions = snapshot.permissions;
+    load().catch(showError);
+  }
   const old = info?.conversations.find(c => c.id === selected);
   if (old && old.archived !== snapshot.archived) {
     Object.assign(old, snapshot);
@@ -155,7 +170,7 @@ $('lock-owner').onclick = () => {
   load(shared).catch(showError);
 };
 $('lock').onclick = () => { cancelOwner(); ArkeAuth.clear(); request = ArkeAuth.bind(); clearView(); };
-$('select').onchange = () => { select($('select').value); closeSidebar(); };
+$('select').onchange = () => { room.hidden = true; room.open({ request, enabled: false }); select($('select').value); closeSidebar(); };
 $('profiles').onchange = profileDescription;
 $('sidebar-toggle').onclick = () => {
   const open = document.body.toggleAttribute('data-sidebar-open');
@@ -177,3 +192,13 @@ $('create').onsubmit = async e => {
   finally { button.disabled = false; }
 };
 if (ArkeAuth.key()) authenticate(ArkeAuth.key());
+
+chat.addEventListener('access-revoked', () => { cancelOwner(); ArkeAuth.clear(); request = ArkeAuth.bind(); clearView(); $('error').textContent = 'Access changed. Sign in again.'; });
+room.addEventListener('access-revoked', () => { cancelOwner(); ArkeAuth.clear(); request = ArkeAuth.bind(); clearView(); $('error').textContent = 'Access changed. Sign in again.'; });
+$('project-toggle').onclick = () => {
+  room.hidden = !room.hidden;
+  room.open({ request, enabled: !room.hidden, user: info?.user, canSend: can('arke.project.send') });
+  chat.hidden = !room.hidden || !selected;
+  $('no-conversation').hidden = !room.hidden || !!selected;
+  closeSidebar();
+};

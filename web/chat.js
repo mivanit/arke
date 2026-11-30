@@ -5,7 +5,7 @@ const element = (tag, text, parent) => { const el = document.createElement(tag);
 const HISTORY_ROWS = 300;
 const HISTORY_BYTES = 1024 * 1024;
 const errorText = error => typeof error === 'string' ? error : error?.message || (error ? JSON.stringify(error) : '');
-const originLabel = origin => origin === 'bus' ? 'Bus notification' : origin?.startsWith('agent:') ? 'Parent agent' : 'You';
+const originLabel = (origin, actor, viewer) => origin === 'bus' ? 'Bus notification' : origin?.startsWith('agent:') ? 'Parent agent' : actor ? (actor.id === viewer?.id ? 'You' : actor.name) : viewer ? 'Legacy human' : 'You';
 
 export class ArkeChat extends HTMLElement {
   constructor() {
@@ -104,11 +104,11 @@ export class ArkeChat extends HTMLElement {
     this.$('detail').onclose = () => { if (!this.$('detail').open) { this.detailGeneration++; this.$('detail-text').textContent = ''; } };
   }
 
-  async open({ id, request, owner = false, preserveDraft = false }) {
-    const draft = preserveDraft && id === this.id ? { text: this.$('message').value, interrupt: this.$('interrupt').checked, pending: this.pending } : null;
+  async open({ id, request, owner = false, viewer = null, preserveDraft = false }) {
+    const draft = preserveDraft && id === this.id && viewer?.id === this.viewer?.id ? { text: this.$('message').value, interrupt: this.$('interrupt').checked, pending: this.pending } : null;
     this.disconnect();
     this.sending = false; this.controlling = false;
-    this.id = id; this.request = request; this.owner = owner; this.snapshot = null; this.snapshotHistorySeen = false; this.history = new Map();
+    this.id = id; this.request = request; this.owner = owner; this.viewer = viewer; this.snapshot = null; this.snapshotHistorySeen = false; this.history = new Map();
     this.tail = new Map(); this.rows = new Map(); this.browsing = false; this.tailHasEarlier = false;
     this.detailGeneration = (this.detailGeneration || 0) + 1; this.$('detail').close(); this.$('detail-text').textContent = '';
     this.historyGeneration++; this.hasEarlier = false; this.loadingEarlier = false;
@@ -118,7 +118,7 @@ export class ArkeChat extends HTMLElement {
     this.$('send').disabled = true; this.$('earlier').hidden = true; this.$('earlier').disabled = false; this.$('latest').hidden = true; this.$('resume').hidden = true;
     this.approvalsSignature = ''; this.$('error').textContent = ''; this.$('message').value = '';
     this.$('interrupt').checked = false; this.$('interrupt').disabled = true;
-    try { this.pending = id ? JSON.parse(sessionStorage.getItem('arke.pending.' + id) || 'null') : null; } catch { this.pending = null; }
+    try { this.pending = id ? JSON.parse(sessionStorage.getItem(this.pendingKey(id)) || 'null') : null; } catch { this.pending = null; }
     if (draft) this.pending = draft.pending;
     if (this.pending) { this.$('message').value = this.pending.text; this.$('send').textContent = 'Retry same message'; }
     else this.$('send').textContent = 'Send';
@@ -172,10 +172,10 @@ export class ArkeChat extends HTMLElement {
 
   renderControls() {
     const s = this.snapshot;
-    this.$('send').disabled = this.sending || !s || (!!s.archived && !this.pending);
+    this.$('send').disabled = this.sending || !this.can('send') || !s || (!!s.archived && !this.pending);
     this.$('send').textContent = this.pending ? (s?.archived ? 'Check delivery' : 'Retry same message') : s?.paused || s?.held ? 'Queue message' : 'Send';
-    this.$('message').disabled = !!s?.archived;
-    this.$('interrupt').disabled = !s?.active || !!s.paused || !!s.stopping || !!s.retiring || !!s.interrupting || !!s.archived;
+    this.$('message').disabled = !this.can('send') || !!s?.archived;
+    this.$('interrupt').disabled = !this.can('interrupt') || !s?.active || !!s.paused || !!s.stopping || !!s.retiring || !!s.interrupting || !!s.archived;
     this.$('interrupt-label').hidden = this.$('interrupt').disabled;
     this.$('send-hint').textContent = s?.archived ? 'Archived. Restore this conversation to send messages.' :
       s?.paused || s?.held ? 'Messages will wait here until the queue is resumed.' :
@@ -183,15 +183,18 @@ export class ArkeChat extends HTMLElement {
     if (this.$('interrupt').disabled) this.$('interrupt').checked = false;
     for (const [id, action] of [['stop', 'stop'], ['stop-now', 'stop_now'], ['resume', 'resume']]) {
       const control = s?.controls?.[action];
-      this.$(id).hidden = !this.owner || !!s?.archived || (id === 'resume' ? !(s?.paused || s?.held) : (!!s?.paused && !s?.active) || (id === 'stop' && !s?.active));
+      this.$(id).hidden = (!this.owner && !control?.allowed) || !!s?.archived || (id === 'resume' ? !(s?.paused || s?.held) : (!!s?.paused && !s?.active) || (id === 'stop' && !s?.active));
       this.$(id).disabled = this.controlling || !control?.allowed;
       this.$(id).title = control?.reason || '';
     }
   }
 
-  clearStoredPending(cid, pending) {
+  pendingKey(cid) { return 'arke.pending.' + (this.viewer ? this.viewer.id + '.' : '') + cid; }
+  can(action) { return this.snapshot?.abilities ? !!this.snapshot.abilities[action] : (action === 'send' || action === 'interrupt' || this.owner); }
+  revoked() { this.open({ id: null, request: this.request }); this.dispatchEvent(new CustomEvent('access-revoked', { bubbles: true, composed: true })); }
+  clearStoredPending(key, pending) {
     try {
-      const key = 'arke.pending.' + cid, stored = JSON.parse(sessionStorage.getItem(key) || 'null');
+      const stored = JSON.parse(sessionStorage.getItem(key) || 'null');
       if (stored?.request_id === pending.request_id) sessionStorage.removeItem(key);
     } catch { /* memory-only */ }
   }
@@ -202,13 +205,13 @@ export class ArkeChat extends HTMLElement {
       const text = this.$('message').value;
       if (!text.trim()) return;
       this.pending = { request_id: uuid(), text, interrupt: this.$('interrupt').checked, target: this.snapshot?.active || null };
-      try { sessionStorage.setItem('arke.pending.' + this.id, JSON.stringify(this.pending)); } catch { /* memory-only */ }
+      try { sessionStorage.setItem(this.pendingKey(this.id), JSON.stringify(this.pending)); } catch { /* memory-only */ }
     }
     this.sending = true; this.renderControls();
-    const cid = this.id, pending = this.pending, generation = this.generation, request = this.request, path = this.path('/messages');
+    const pendingKey = this.pendingKey(this.id), pending = this.pending, generation = this.generation, request = this.request, path = this.path('/messages');
     try {
       await request(path, { method: 'POST', body: JSON.stringify(pending) });
-      this.clearStoredPending(cid, pending);
+      this.clearStoredPending(pendingKey, pending);
       if (generation !== this.generation) return;
       this.pending = null;
       if (this.$('message').value === pending.text) { this.$('message').value = ''; this.$('interrupt').checked = false; }
@@ -218,7 +221,7 @@ export class ArkeChat extends HTMLElement {
       if (generation !== this.generation) return;
       if (error.status && error.status < 500) {
         this.pending = null;
-        this.clearStoredPending(cid, pending);
+        this.clearStoredPending(pendingKey, pending);
         this.$('send').textContent = 'Send';
       } else this.$('send').textContent = 'Retry same message';
       this.$('error').textContent = error.message + (this.pending ? '\nDelivery is uncertain. Retry sends the same message with the same ID.' : '');
@@ -244,14 +247,17 @@ export class ArkeChat extends HTMLElement {
             while ((end = buffer.indexOf('\n\n')) >= 0) {
               const frame = buffer.slice(0, end); buffer = buffer.slice(end + 2);
               const data = frame.split('\n').filter(line => line.startsWith('data: ')).map(line => line.slice(6)).join('\n');
-              if (data && !controller.signal.aborted && generation === this.generation) this.render(JSON.parse(data));
+              if (!controller.signal.aborted && generation === this.generation) {
+                if (frame.includes('event: access_revoked')) { this.revoked(); return; }
+                if (data) this.render(JSON.parse(data));
+              }
             }
           }
         } finally { controller.signal.removeEventListener('abort', stop); await reader.cancel().catch(() => {}); reader.releaseLock(); }
       } catch (error) {
         if (controller.signal.aborted || generation !== this.generation) return;
         this.$('status').textContent = 'Disconnected. Reconnecting does not restart work.';
-        if (error.status === 401 || error.status === 403) { this.$('error').textContent = error.message; return; }
+        if (error.status === 401 || error.status === 403) { if (this.viewer) this.revoked(); else this.$('error').textContent = error.message; return; }
       }
       if (!controller.signal.aborted) await new Promise(resolve => {
         const finish = () => { clearTimeout(timer); controller.signal.removeEventListener('abort', finish); resolve(); };
@@ -279,7 +285,7 @@ export class ArkeChat extends HTMLElement {
     if (snapshot.error) this.$('error').textContent = snapshot.error;
     else if (previous?.error && this.$('error').textContent === previous.error) this.$('error').textContent = '';
     this.renderControls();
-    if (!previous || previous.control_token !== snapshot.control_token || previous.archived !== snapshot.archived || previous.stopping !== snapshot.stopping || previous.active !== snapshot.active || JSON.stringify(previous.controls) !== JSON.stringify(snapshot.controls)) {
+    if (!previous || previous.control_token !== snapshot.control_token || previous.archived !== snapshot.archived || previous.stopping !== snapshot.stopping || previous.active !== snapshot.active || JSON.stringify(previous.controls) !== JSON.stringify(snapshot.controls) || JSON.stringify(previous.permissions) !== JSON.stringify(snapshot.permissions)) {
       this.lifecycleChanged();
     }
     this.$('preview').textContent = snapshot.preview;
@@ -293,16 +299,16 @@ export class ArkeChat extends HTMLElement {
     for (const item of snapshot.queue) {
       const box = element('div', undefined, this.$('queue')); box.className = 'pending';
       const label = { queued: 'Queued message', held: 'Waiting message', uncertain: 'Delivery uncertain' }[item.status] || item.status;
-      element('b', label + (item.origin === 'bus' || item.origin?.startsWith('agent:') ? ' · ' + originLabel(item.origin) : ''), box);
+      element('b', label + ' · ' + originLabel(item.origin, item.actor, this.viewer), box);
       element('p', item.text, box);
-      if (this.owner && ['queued', 'held'].includes(item.status)) {
+      if (this.can('queue') && ['queued', 'held'].includes(item.status)) {
         element('button', 'Discard', box).onclick = () => this.action('/requests/' + encodeURIComponent(item.id) + '/discard', {});
-      } else if (this.owner && item.status === 'uncertain') {
+      } else if (this.can('queue') && item.status === 'uncertain') {
         element('p', 'Inspect the native conversation before resolving this request. It will not be replayed.', box);
         element('button', 'I checked its outcome', box).onclick = () => this.action('/requests/' + encodeURIComponent(item.id) + '/resolve', {});
       }
     }
-    const signature = JSON.stringify([snapshot.approvals, snapshot.stopping, snapshot.state === 'interrupting']);
+    const signature = JSON.stringify([snapshot.approvals, this.can('approve'), snapshot.stopping, snapshot.state === 'interrupting']);
     if (signature !== this.approvalsSignature) {
       this.approvalsSignature = signature; this.$('approvals').replaceChildren();
       for (const approval of snapshot.approvals) this.renderApproval(approval);
@@ -368,7 +374,7 @@ export class ArkeChat extends HTMLElement {
       let row = this.rows.get(item.seq);
       if (!row) {
         row = element('article'); row.dataset.kind = item.kind; this.rows.set(item.seq, row);
-        element('small', item.kind === 'user' ? originLabel(item.data.origin) : item.kind === 'message' ? 'Agent' : item.kind === 'completed' && item.data.status === 'completed' ? 'Turn completed' : item.data.status || item.kind, row);
+        element('small', item.kind === 'user' ? originLabel(item.data.origin, item.data.actor, this.viewer) : item.kind === 'message' ? 'Agent' : item.kind === 'completed' && item.data.status === 'completed' ? 'Turn completed' : item.data.status || item.kind, row);
         if (item.deferred) {
           element('button', 'Load full output', row).onclick = () => this.detail(item);
         } else if (item.kind === 'tool') {
@@ -405,7 +411,7 @@ export class ArkeChat extends HTMLElement {
   renderApproval(approval) {
     const box = element('div', undefined, this.$('approvals')); box.className = 'pending';
     element('b', approval.kind === 'input' ? 'Agent has a question' : 'Permission requested', box);
-    if (!this.owner) { element('p', 'Waiting for the owner.', box); return; }
+    if (!this.can('approve')) { element('p', this.viewer ? 'Waiting for an operator.' : 'Waiting for the owner.', box); return; }
     if (this.snapshot.stopping || this.snapshot.state === 'interrupting') { element('p', 'Execution is stopping.', box); return; }
     if (approval.kind === 'input') {
       const form = element('form', undefined, box), fields = [];

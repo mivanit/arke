@@ -20,6 +20,8 @@ class WebConfig:
     profiles: dict[str, Launch]
     owner_key: str
     chat_key: str = ""
+    named_users: bool = False
+    shared_profiles: tuple[str, ...] = ()
     host: str = "127.0.0.1"
     port: int = 7780
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1", "[::1]")
@@ -117,10 +119,30 @@ def load(path: Path) -> WebConfig:
     if shared is not None and shared not in profiles:
         raise ValueError("shared_profile must name a configured profile")
     validate_delegation(delegation, profiles, shared)
-    owner = private_key(
-        resolve(web["owner_key_file"])
-        if web.get("owner_key_file")
-        else state / "owner.key"
+    named = web.get("named_users", False)
+    published = web.get("shared_profiles", [])
+    if (
+        type(named) is not bool
+        or not isinstance(published, list)
+        or any(not isinstance(p, str) or p not in profiles for p in published)
+    ):
+        raise ValueError(
+            "named_users must be boolean and shared_profiles must name configured profiles"
+        )
+    if named and (shared or web.get("owner_key_file") or web.get("chat_key_file")):
+        raise ValueError(
+            "named_users replaces owner/chat keys and shared_profile; use shared_profiles"
+        )
+    if published and not named:
+        raise ValueError("shared_profiles requires named_users")
+    owner = (
+        ""
+        if named
+        else private_key(
+            resolve(web["owner_key_file"])
+            if web.get("owner_key_file")
+            else state / "owner.key"
+        )
     )
     chat = (
         private_key(resolve(web["chat_key_file"])) if web.get("chat_key_file") else ""
@@ -141,6 +163,8 @@ def load(path: Path) -> WebConfig:
         delegation=delegation,
         owner_key=owner,
         chat_key=chat,
+        named_users=named,
+        shared_profiles=tuple(published),
         host=web.get("host", "127.0.0.1"),
         port=port,
         allowed_hosts=allowed,

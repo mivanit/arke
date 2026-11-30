@@ -1682,7 +1682,7 @@ function msgLi(m, fresh) {
   const where = `sent from ${m.host}${m.cwd ? ":" + m.cwd : ""}`;
   const collapse = feedCollapses(m);
   return `<li class="msg${cls}${m.mode === "board" ? " board" : ""}${fresh ? " new" : ""}" data-id="${m.id}" ${band(m.from, m.to[0]?.name || "")}><time datetime="${new Date(m.ts * 1000).toISOString()}" tabindex="0" data-tip="${esc(where)}">${clock(m.ts)}</time>
-      <div><div class="route">${m.from === "human" ? `<span class="who">you</span>` : agentLink(m.from, "who")}${m.fromAs ? ` <span class="sub" data-tip="sent before it was renamed">(as ${esc(m.fromAs)})</span>` : ""} → ${m.to.map(recipient).join(", ")}${m.mode === "board" ? ' <span class="board-tag">board</span>' : ""}</div>
+      <div><div class="route">${m.from === "human" ? `<span class="who">${esc(m.author?.name || "human")}</span>` : agentLink(m.from, "who")}${m.fromAs ? ` <span class="sub" data-tip="sent before it was renamed">(as ${esc(m.fromAs)})</span>` : ""} → ${m.to.map(recipient).join(", ")}${m.mode === "board" ? ' <span class="board-tag">board</span>' : ""}</div>
       ${txt(m.text, collapse)}</div></li>`;
 }
 // older messages: one page at a time below the oldest shown (the feed is newest first)

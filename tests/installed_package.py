@@ -62,6 +62,8 @@ def check(uv: str, asset_root: Path) -> None:
         with zipfile.ZipFile(wheel) as archive:
             names = archive.namelist()
             assert "arke/web/chat.js" in names
+            assert "arke/web/projects.js" in names
+            assert "arke/access.py" in names
             assert not any(Path(name).name in assets.ASSET_FILES for name in names)
             assert not any(
                 part in name.split("/")
@@ -110,6 +112,14 @@ def check(uv: str, asset_root: Path) -> None:
                 ]
             )
             run([uv, "pip", "check", "--python", python])
+            run(
+                [
+                    str(venv / "bin/arke-access"),
+                    "--state",
+                    str(directory / "access-state"),
+                    "users",
+                ]
+            )
             probe = f"""
 import importlib.util
 from pathlib import Path

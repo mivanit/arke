@@ -8,6 +8,10 @@ const ArkeAuth = (() => {
   }
   function use(value, role) {
     generation++; locked = false; remember(value);
+    if (role === 'user') {
+      chatKey = '';
+      try { sessionStorage.removeItem('arke.chat-key'); } catch { /* memory-only */ }
+    }
     if (role === 'chat') {
       chatKey = value;
       try { sessionStorage.setItem('arke.chat-key', chatKey); } catch { /* memory-only */ }
