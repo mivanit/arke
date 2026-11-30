@@ -39,12 +39,14 @@ class BusModel(ScriptedModel):
     def next_action(self, body: dict[str, Any]) -> dict[str, Any] | None:
         if len(self.requests) > 8:
             raise ValueError("unexpected extra MCP model request")
-        history = json.dumps(body.get("messages", body.get("input", [])))
-        if "call_mcp_send" in history:
+        results = tool_results(body)
+        if "call_mcp_send" in results:
             return None
         tool, arguments = "arke_inbox", {}
-        if "call_mcp_inbox" in history:
-            nonce = re.search(r"MCP-NONCE: ([a-f0-9]{32})", history)
+        if "call_mcp_inbox" in results:
+            nonce = re.search(
+                r"MCP-NONCE: ([a-f0-9]{32})", json.dumps(results["call_mcp_inbox"])
+            )
             assert nonce, "native model did not receive the MCP inbox result"
             tool, arguments = (
                 "arke_send",

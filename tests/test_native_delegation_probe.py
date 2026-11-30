@@ -7,7 +7,45 @@ from typing import Any
 
 import pytest
 
-from tests.native_mcp import DelegationModel, child_result
+from tests.native_mcp import BusModel, DelegationModel, child_result
+
+
+def test_bus_probe_waits_for_inbox_and_send_results_after_discovery() -> None:
+    model = BusModel()
+    nonce = "a" * 32
+    body: dict[str, Any] = {"messages": [], "tools": [{"name": "ToolSearch"}]}
+
+    def reply(call: str, value: str) -> None:
+        body["messages"].append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": call, "content": value}
+                ],
+            }
+        )
+
+    try:
+        action = model.next_action(body)
+        assert action is not None and action["name"] == "ToolSearch"
+        reply(action["id"], "Tool loaded.")
+        body["tools"].append({"name": "mcp__arke__arke_inbox"})
+        action = model.next_action(body)
+        assert action is not None and action["id"] == "call_mcp_inbox"
+        body["messages"].append({"role": "assistant", "content": [action]})
+        assert model.next_action(body) == action, "invocation is not a result"
+        reply(action["id"], "MCP-NONCE: " + nonce)
+        action = model.next_action(body)
+        assert action is not None and action["name"] == "ToolSearch"
+        reply(action["id"], "Tool loaded.")
+        body["tools"].append({"name": "mcp__arke__arke_send"})
+        action = model.next_action(body)
+        assert action is not None and action["id"] == "call_mcp_send"
+        assert action["arguments"]["text"] == "MCP echo: " + nonce
+        reply(action["id"], '{"id": 1}')
+        assert model.next_action(body) is None
+    finally:
+        model.server.server_close()
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex"])
