@@ -12,7 +12,7 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     let revoked = false, loseProjectReply = true;
     const base = { id: 'shared', name: 'Shared agent', profile: 'shared', shared: true, harness: 'codex', cwd: '/workspace', state: 'idle', active: null, paused: false, archived: false, error: '', preview: '', control_token: 'one', revision: 'one', queue: [], approvals: [], history_mode: 'replace', history: [
       { seq: 1, kind: 'user', data: { text: 'My message', origin: 'human', actor: { id: 'bob', name: 'Bob' } } },
-      { seq: 2, kind: 'user', data: { text: 'Another message', origin: 'human', actor: { id: 'carol', name: '<Carol>' } } },
+      { seq: 2, kind: 'user', data: { text: 'Please explain event: access_revoked', origin: 'human', actor: { id: 'carol', name: '<Carol>' } } },
       { seq: 3, kind: 'user', data: { text: 'Old message', origin: 'human' } },
     ] };
     await page.route('http://multiplayer.test/**', async route => {
@@ -23,8 +23,8 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
         const row = { ...base, controls: Object.fromEntries(['stop', 'stop_now', 'resume', 'archive', 'restore'].map(a => [a, { allowed: operator, reason: operator ? '' : 'Permission required' }])), abilities: { send: true, interrupt: operator, approve: operator, queue: operator } };
         if (url.pathname === '/api/conversations') return route.fulfill({ json: { conversations: [row], role: 'user', user: { id: user, name: user }, permissions: { 'arke.chat.send': true, 'arke.project.send': true, 'arke.agent.archive': operator }, shared: null, title: 'Team', dashboard: false, projects: true, profiles: [] } });
         if (url.pathname.endsWith('/events')) return route.fulfill({ contentType: 'text/event-stream', body: 'event: snapshot\ndata: ' + JSON.stringify(row) + '\n\n' });
-        if (url.pathname === '/api/projects') return route.fulfill({ json: { projects: [{ path: '/humans', members: 0, subscribed: 0 }] } });
-        if (url.pathname === '/api/project-messages' && req.method() === 'GET') return route.fulfill({ json: { messages: [{ id: 1, ts: 1700000000, from: 'human', author: { id: 'carol', name: '<Carol>' }, text: '<img src=x onerror=alert(1)>' }] } });
+        if (url.pathname === '/api/projects') return route.fulfill({ json: { can_send: true, projects: [{ path: '/humans', members: 0, subscribed: 0 }] } });
+        if (url.pathname === '/api/project-messages' && req.method() === 'GET') return route.fulfill({ json: { can_send: true, cursor: 1, has_more: false, has_earlier: false, messages: [{ id: 1, ts: 1700000000, from: 'human', author: { id: 'carol', name: '<Carol>' }, text: '<img src=x onerror=alert(1)>' }] } });
         if (url.pathname === '/api/project-messages' && req.method() === 'POST') {
           posts.push(req.postDataJSON());
           if (loseProjectReply) { loseProjectReply = false; return route.abort(); }
@@ -76,6 +76,70 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     await page.locator('#login').waitFor({ state: 'visible' });
     assert.equal(await page.locator('arke-projects #feed').textContent(), '');
     assert.equal(await page.evaluate(() => ArkeAuth.key()), '');
+    // Cursor paging, navigation races, and list refreshes on the reusable room component.
+    const roomChecks = await page.evaluate(async () => {
+      const room = document.createElement('arke-projects'); document.body.append(room);
+      const calls = [], make = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => ({ id: from + i, ts: 1700000000, from: 'human', text: 'message ' + (from + i) }));
+      let release, high = 100;
+      const request = async path => {
+        calls.push(path);
+        const url = new URL(path, location.origin);
+        if (url.pathname === '/api/projects') return { can_send: true, projects: [{ path: '/humans' }, { path: '/other' }] };
+        if (url.searchParams.has('before')) return new Promise(resolve => { release = resolve; });
+        const since = Number(url.searchParams.get('since') || 0), end = Math.min(since + 100, high);
+        return { can_send: true, messages: since < end ? make(since + 1, end) : [], cursor: end, has_more: end < high, has_earlier: true };
+      };
+      const wait = async condition => {
+        const end = Date.now() + 5000;
+        while (!condition()) { if (Date.now() > end) throw Error('room test timed out'); await new Promise(r => setTimeout(r, 5)); }
+      };
+      const options = { request, enabled: true, user: { id: 'bob' }, canSend: true };
+      await room.open(options); await wait(() => room.cursor === 100);
+      high = 300; room.pollSoon(); await wait(() => room.cursor === 300);
+      const contiguous = [...room.messages.keys()].every((id, i) => id === i + 1) && room.messages.size === 300;
+      const firstNode = room.$('feed').firstChild; clearTimeout(room.timer); await room.poll(); clearTimeout(room.timer);
+      const stable = room.$('feed').firstChild === firstNode;
+      room.$('text').value = 'keep this draft'; await room.open(options);
+      const preserved = room.$('text').value === 'keep this draft' && room.cursor === 300;
+      const earlier = room.readEarlier(); await wait(() => !!release);
+      const old = release; release = null;
+      await wait(() => !room.polling); clearTimeout(room.timer);
+      const count = calls.length; await room.poll(); clearTimeout(room.timer);
+      const lightweight = calls.slice(count).every(path => path === '/api/projects');
+      room.$('room').value = '/other'; room.switchRoom();
+      const enabled = !room.$('earlier').disabled;
+      old({ messages: make(900, 901), can_send: true, has_earlier: false }); await earlier;
+      await wait(() => room.cursor === 300);
+      const switched = !room.messages.has(900);
+      const another = room.readEarlier(); await wait(() => !!release);
+      room.latest(); release({ messages: make(800, 801), can_send: true, has_earlier: false }); await another;
+      await wait(() => room.cursor === 300);
+      const latest = !room.messages.has(800) && !room.browsing && !room.$('earlier').disabled;
+      await room.open({ ...options, user: { id: 'carol' } });
+      const isolated = room.$('text').value === '';
+      room.remove();
+      return { contiguous, stable, preserved, lightweight, enabled, switched, latest, isolated };
+    });
+    assert.deepEqual(roomChecks, { contiguous: true, stable: true, preserved: true, lightweight: true, enabled: true, switched: true, latest: true, isolated: true });
+
+    const eventChecks = await page.evaluate(async () => {
+      const chat = document.createElement('arke-chat'); document.body.append(chat);
+      let stream, revoked = false;
+      const request = async () => new Response(new ReadableStream({ start(controller) { stream = controller; } }));
+      await chat.open({ id: null, request }); chat.id = 'fixture';
+      chat.revoked = () => { revoked = true; chat.disconnect(); };
+      const controller = new AbortController();
+      const running = chat.follow(controller);
+      const row = { id: 'fixture', name: 'Agent', harness: 'codex', cwd: '/workspace', active: null, state: 'idle', paused: false, archived: false, queue: [], history_mode: 'replace', history: [{ seq: 1, kind: 'message', data: { text: 'event: access_revoked' } }], approvals: [], controls: {}, abilities: {} };
+      const encoder = new TextEncoder();
+      stream.enqueue(encoder.encode('event: snapshot\ndata: ' + JSON.stringify(row) + '\n\n'));
+      await new Promise(r => setTimeout(r, 20));
+      const textSafe = !revoked && chat.snapshot?.id === 'fixture';
+      stream.enqueue(encoder.encode('event: access_revoked\ndata: {}\n\n'));
+      await running; controller.abort(); chat.remove();
+      return { textSafe, revoked };
+    });
+    assert.deepEqual(eventChecks, { textSafe: true, revoked: true });
     assert.deepEqual(errors, []);
     console.log('ok: named authors, permissions, identity-scoped drafts and retries, human rooms, and revoked access');
   } finally { await browser.close(); }

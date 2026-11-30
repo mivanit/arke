@@ -3,7 +3,9 @@ const ArkeAuth = (() => {
   let key = "", chatKey = "", locked = false, generation = 0, dialog;
   try { key = sessionStorage.getItem("arke.key") || ""; chatKey = sessionStorage.getItem("arke.chat-key") || ""; } catch { /* memory-only when storage is disabled */ }
   function remember(value) {
+    const changed = key !== value;
     key = value;
+    if (changed) window.dispatchEvent(new Event('arke-access-changed'));
     try { if (key) sessionStorage.setItem("arke.key", key); else sessionStorage.removeItem("arke.key"); } catch { /* memory-only */ }
   }
   function use(value, role) {
@@ -87,6 +89,14 @@ const ArkeAuth = (() => {
       return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
     } finally { clearTimeout(timer); }
   }
-  return { fetch: request, bind, use, clear, key: () => key,
+  // Legacy APIs need Response objects and the login dialog, but retries still
+  // belong to the credential that created them.
+  function bindFetch(candidate = key) {
+    return (url, options = {}) => {
+      if (key !== candidate) throw keyError('Access changed; this operation belongs to the previous account.');
+      return request(url, options);
+    };
+  }
+  return { fetch: request, bind, bindFetch, use, clear, key: () => key,
     lockOwner: () => { use(chatKey, chatKey ? 'chat' : undefined); return key; } };
 })();

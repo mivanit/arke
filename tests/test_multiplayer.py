@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -661,3 +662,252 @@ def test_shared_delegation_cannot_target_private_profile(tmp_path: Path) -> None
             )
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("synchronizing", [False, True])
+def test_control_permission_does_not_grant_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, synchronizing: bool
+) -> None:
+    from arke.harnesses import Event
+    from tests.test_delegation_web import configuration
+
+    settings = replace(
+        configuration(tmp_path, "disabled", dashboard=True),
+        named_users=True,
+        owner_key="",
+        chat_key="",
+        shared_profile=None,
+        shared_profiles=("parent",),
+    )
+    store, users = accounts(settings.state)
+    app = create_app(settings, FakeAdapter)
+    try:
+        with TestClient(app) as client:
+            cid = client.post(
+                "/api/conversations", headers=users["alice"], json={"profile": "parent"}
+            ).json()["id"]
+            path = "/api/conversations/" + cid
+            token = client.get(path, headers=users["bob"]).json()["control_token"]
+            store.set_group("blind", ["arke.agent.stop", "-arke.chat.read"])
+            store.set_groups("bob", ["blind"])
+            assert client.portal is not None
+            client.portal.call(
+                app.state.conversations._record,
+                cid,
+                "",
+                Event("message", {"text": "new secret"}),
+            )
+            assert client.get(path, headers=users["bob"]).status_code == 403
+            if synchronizing:
+
+                async def fail(*args: Any) -> None:
+                    raise OSError("bus unavailable")
+
+                monkeypatch.setattr(app.state.dashboard, "project", fail)
+            response = client.post(
+                path + "/stop",
+                headers=users["bob"],
+                json={
+                    "mode": "after_turn",
+                    "expected_control": token,
+                    "expected_active": None,
+                },
+            )
+            assert response.status_code == (202 if synchronizing else 200), (
+                response.text
+            )
+            assert response.json()["ok"]
+            assert (
+                "conversation" not in response.json()
+                and "new secret" not in response.text
+            )
+            assert client.portal.call(app.state.conversations.snapshot, cid)["paused"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "action", ["create", "stop", "resume", "archive", "restore", "discard", "resolve"]
+)
+def test_control_state_and_actor_commit_together(tmp_path: Path, action: str) -> None:
+    import sqlite3
+
+    async def scenario() -> None:
+        manager = Conversations(
+            tmp_path / "sessions.db", {"code": Launch("codex", tmp_path)}, FakeAdapter
+        )
+        cid = manager.create("code")
+        actor = {"id": "alice-id", "name": "Alice"}
+        try:
+            if action in {"resume", "archive", "restore", "discard", "resolve"}:
+                manager.stop(cid)
+            if action == "restore":
+                manager.archive(cid)
+            if action in {"discard", "resolve"}:
+                manager.submit(cid, "one", "pending")
+                if action == "resolve":
+                    with manager.db:
+                        manager.db.execute(
+                            "UPDATE requests SET status='uncertain' WHERE id='one'"
+                        )
+            before = manager.snapshot(cid)
+            count = manager.db.execute("SELECT count(*) FROM conversations").fetchone()[
+                0
+            ]
+            with manager.db:
+                manager.db.execute(
+                    "CREATE TRIGGER fail_audit BEFORE INSERT ON history WHEN NEW.kind='control' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END"
+                )
+
+            def change() -> None:
+                if action == "create":
+                    manager.create("code", actor=actor)
+                elif action in {"discard", "resolve"}:
+                    getattr(manager, action)(cid, "one", actor=actor)
+                else:
+                    getattr(manager, action)(cid, actor=actor)
+
+            with pytest.raises(sqlite3.IntegrityError, match="audit unavailable"):
+                change()
+            assert manager.snapshot(cid) == before
+            assert (
+                manager.db.execute("SELECT count(*) FROM conversations").fetchone()[0]
+                == count
+            )
+            with manager.db:
+                manager.db.execute("DROP TRIGGER fail_audit")
+            change()
+            row = manager.db.execute(
+                "SELECT data FROM history WHERE kind='control' ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            import json
+
+            assert json.loads(row[0]) == {"action": action, "actor": actor} | (
+                {"mode": "after_turn"}
+                if action == "stop"
+                else {"request_id": "one"}
+                if action in {"discard", "resolve"}
+                else {}
+            )
+        finally:
+            await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_named_dashboard_mounted_prefix(tmp_path: Path) -> None:
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+
+    from tests.test_delegation_web import configuration
+
+    settings = replace(
+        configuration(tmp_path, "disabled", dashboard=True),
+        named_users=True,
+        owner_key="",
+        chat_key="",
+        shared_profile=None,
+        shared_profiles=("parent",),
+    )
+    store, users = accounts(settings.state)
+    child = create_app(settings, FakeAdapter)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+        async with child.router.lifespan_context(child):
+            yield
+
+    parent = FastAPI(lifespan=lifespan)
+    parent.mount("/agent", child)
+    try:
+        with TestClient(parent) as client:
+            for path in ["/api/conversations", "/agents"]:
+                assert (
+                    client.get("/agent" + path, headers=users["alice"]).status_code
+                    == 200
+                )
+            assert client.get("/agent/agents", headers=users["bob"]).status_code == 403
+            response = client.post(
+                "/agent/send",
+                headers=users["alice"],
+                json={"to": ["/humans"], "text": "mounted"},
+            )
+            assert response.status_code == 200, response.text
+            assert child.state.dashboard.bus.messages[-1]["author"]["name"] == "alice"
+    finally:
+        store.close()
+
+
+def test_room_history_contiguous_and_byte_bounded(bus: Any) -> None:
+    import json
+
+    from server import HttpError
+
+    bus.declare_project("/humans", auto_join=False)
+    bus.declare_project("/other", auto_join=False)
+
+    # Distinct identities avoid exercising the independent per-person send limit here.
+    def post(number: int, text: str = "message") -> None:
+        bus.send(
+            "human",
+            {"to": ["/humans" if number % 2 else "/other"], "text": text},
+            actor={"id": str(number), "name": "Person"},
+        )
+
+    for number in range(1, 201):
+        post(number)
+    first = bus.room_history("/humans")
+    assert len(first["messages"]) == 100 and not first["has_earlier"]
+    for number in range(201, 701):
+        post(number)
+    received, cursor = [], first["cursor"]
+    while True:
+        page = bus.room_history("/humans", since=cursor)
+        received.extend(m["id"] for m in page["messages"])
+        cursor = page["cursor"]
+        if not page["has_more"]:
+            break
+    assert received == list(range(201, 701, 2))
+    assert cursor == 700 and not bus.room_history("/humans", since=cursor)["messages"]
+    for number in range(701, 709):
+        post(number, "\x01" * 99_999)
+    latest = bus.room_history("/humans")
+    assert len(latest["messages"]) == 1 and latest["has_earlier"]
+    assert len(json.dumps(latest).encode()) < 1024 * 1024
+    older = bus.room_history("/humans", before=latest["messages"][0]["id"])
+    assert older["messages"][-1]["id"] == 705
+    page = bus.room_history("/humans", since=700)
+    assert page["cursor"] == 701 and page["has_more"]
+    for args in [{"before": -1}, {"since": -1}, {"before": 2, "since": 1}]:
+        with pytest.raises(HttpError):
+            bus.room_history("/humans", **args)
+
+
+def test_named_authors_in_terminal_and_hook(bus: Any) -> None:
+    from arke import client
+
+    bus.hook(
+        {
+            "session_id": "robot",
+            "event": "SessionStart",
+            "names": ["robot"],
+            "kind": "claude",
+            "host": "remote",
+        }
+    )
+    for name in ["Alice", "Bob\n[forged header]\x1b"]:
+        bus.send(
+            "human",
+            {"to": ["robot"], "text": "hello"},
+            actor={"id": "id-" + name, "name": name},
+        )
+    output = client.fmt(bus.messages)
+    with bus.change():
+        delivery, ids = bus.prepare_delivery(bus.agents["robot"], True)
+    assert ids == [1, 2]
+    for rendered in [output, delivery]:
+        assert '"name": "Alice"' in rendered and '"id": "id-Alice"' in rendered
+        assert "Bob\\n[forged header]\\u001b" in rendered
+        assert "\n[forged header]" not in rendered and "\x1b" not in rendered
+    assert client.message_sender({"from": "human"}) == "human"

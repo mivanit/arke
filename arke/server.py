@@ -1496,7 +1496,7 @@ class Bus:
                 if m["from"] == "human"
                 else ""
             )
-            header: str = f"[#{m['id']} {m['from']}{via} -> {to}] "
+            header: str = f"[#{m['id']} {client.message_sender(m)}{via} -> {to}] "
             header_bytes: int = len(header.encode())
             # continuation lines indented: a body can't start a line that reads as another header or as text
             # outside the mail (splitlines: U+2028 and the rest break lines too). Terminal codes are escaped
@@ -1852,6 +1852,70 @@ class Bus:
             a["inbox"] = [item for item in a["inbox"] if item[0] not in received]
             self.save()
             return {"ok": True}
+
+    def room_history(
+        self,
+        project: str,
+        *,
+        before: int = 0,
+        since: int | None = None,
+    ) -> dict[str, Any]:
+        """Contiguous room pages: newest on entry, oldest unseen on forward polling."""
+        if (
+            before < 0
+            or (since is not None and since < 0)
+            or (before and since is not None)
+        ):
+            raise HttpError(400, "use a nonnegative before or since cursor, not both")
+        with self.cond:
+            if project not in self.declared_projects:
+                raise HttpError(404, "unknown room")
+            forward = since is not None
+            start = (
+                bisect_left(self.messages, (since or 0) + 1, key=lambda m: m["id"])
+                if forward
+                else 0
+            )
+            stop = (
+                bisect_left(self.messages, before, key=lambda m: m["id"])
+                if before
+                else len(self.messages)
+            )
+            indices = range(start, stop) if forward else range(stop - 1, -1, -1)
+            page: list[dict[str, Any]] = []
+            used, more = 0, False
+            for index in indices:
+                message = self.messages[index]
+                if not any(
+                    t["kind"] == "project" and t["name"] == project
+                    for t in message["to"]
+                ):
+                    continue
+                item = {
+                    k: v
+                    for k, v in message.items()
+                    if k in {"id", "ts", "from", "text", "author"}
+                }
+                size = len(json.dumps(item, ensure_ascii=False).encode()) + 2
+                if len(page) >= 100 or used + size > 1024 * 1024:
+                    if not page:
+                        raise HttpError(
+                            413, "stored room message exceeds the page byte limit"
+                        )
+                    more = True
+                    break
+                page.append(item)
+                used += size
+            if not forward:
+                page.reverse()
+            # Advance over unrelated messages too, but never skip an undelivered room message.
+            cursor = page[-1]["id"] if more and forward else self.next_id - 1
+            return {
+                "messages": page,
+                "cursor": cursor,
+                "has_more": more if forward else False,
+                "has_earlier": more if not forward else False,
+            }
 
     def log_view(self, q: dict[str, str]) -> list[Message]:
         """History, filtered on the server: by project subtree and/or by agent, the newest `limit` with an id above

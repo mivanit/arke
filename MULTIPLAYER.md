@@ -96,6 +96,9 @@ Open conversation streams recheck at least once per second. Project chat recheck
 its two-second poll. Removing read access clears the browser view when detected; it
 cannot retract information already downloaded. Revoking a sender does not cancel work
 that was already accepted. An operator can stop execution or discard queued requests.
+Control permissions do not grant read access: a control-only caller receives confirmation
+without the conversation history. Switching credentials clears the dashboard composer;
+an uncertain send remains tied to its original credential.
 
 ## Human permissions and agent tools
 
@@ -108,7 +111,8 @@ Message author metadata identifies the speaker; it does not grant tool authority
 Shared parents can delegate only to shared profiles, and their children are shared.
 Private parents can delegate only to private profiles. Both still require the existing
 container, configured-target, child-count, and approval checks. No automatic continuation
-is added. Control history records the authenticated actor; approval attempts and successful
+is added. Lifecycle and queue changes commit together with their authenticated actor
+records before affecting execution. Approval attempts and successful
 native delivery are separate records, because a lost native acknowledgement is uncertain.
 
 ## Projects
@@ -126,7 +130,14 @@ separate from `/humans`. Declaring an existing project makes its explicitly addr
 history visible to room readers; review existing `/humans` history and memberships
 before enabling named mode on an existing bus. People are never registered as agent identities. Human authors
 use stable IDs for deduplication and rate limits (60 posts per minute per destination
-bucket); existing agent anti-loop limits are unchanged.
+bucket); existing agent anti-loop limits are unchanged. Terminal and hook delivery also
+identify named speakers while keeping `human` as the reply destination.
+
+Room history starts with the latest page, then polls forward using a cursor without
+skipping bursts of messages. Pages contain at most 100 messages and 1 MiB of message
+data. Earlier history is pageable; browsing it continues checking access without
+repeatedly downloading the latest messages. Refreshing the agent list preserves the
+current room and draft.
 
 ## Migration and deployment
 

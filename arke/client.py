@@ -478,10 +478,25 @@ def printable(s: str) -> str:
     )
 
 
+def message_sender(message: dict[str, Any]) -> str:
+    """Keep the reply destination while identifying a named human speaker."""
+    sender = message["from"]
+    if sender == "human" and message.get("author"):
+        return (
+            sender
+            + " ("
+            + printable(
+                json.dumps(message["author"], ensure_ascii=False, sort_keys=True)
+            )
+            + ")"
+        )
+    return sender
+
+
 def fmt(msgs: list[dict[str, Any]]) -> str:
     """Continuation lines are indented, as in hook mail, so a body can't pass for another message."""
     return "\n".join(
-        f"[#{m['id']} {time.strftime('%H:%M', time.localtime(m['ts']))} {m['from']} -> "
+        f"[#{m['id']} {time.strftime('%H:%M', time.localtime(m['ts']))} {message_sender(m)} -> "
         f"{', '.join(t['name'] for t in m['to'])}{' (board)' if m['mode'] == 'board' else ''}] "
         + printable("\n    ".join(m["text"].splitlines()))
         for m in msgs

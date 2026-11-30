@@ -334,7 +334,7 @@ class Dashboard:
         request: Request,
         role: Callable[..., Any],
         read_body: Callable[..., Any],
-        authorize: Callable[[Request], dict[str, str]] | None = None,
+        authorize: Callable[[Request, str], dict[str, str]] | None = None,
     ) -> Response:
         path = request.scope["path"]
         prefix = request.scope.get("root_path", "")
@@ -370,7 +370,7 @@ class Dashboard:
                 )
                 if not valid_bus_key:
                     if authorize:
-                        authorize(request)
+                        authorize(request, path)
                         named = True
                     else:
                         role(request, owner=True)
@@ -383,7 +383,7 @@ class Dashboard:
                 if named:
                     assert authorize is not None
                     with self.bus.cond:
-                        human = authorize(request)
+                        human = authorize(request, path)
                         if request.method == "POST" and path == "/send":
                             result = self.bus.send(
                                 "human", data | {"via": "console"}, actor=human

@@ -152,6 +152,7 @@ export class ArkeChat extends HTMLElement {
       if (generation !== this.generation) return;
       // A response must not replace state received through SSE while it was
       // in flight. The stream will also publish this accepted action.
+      if (!result.conversation) { this.revoked(); return; }
       if (this.snapshot === observed) this.render(result.conversation);
       this.$('error').textContent = this.snapshot?.error || ''; // Keep native failures received while this request was in flight.
     } catch (error) {
@@ -248,7 +249,7 @@ export class ArkeChat extends HTMLElement {
               const frame = buffer.slice(0, end); buffer = buffer.slice(end + 2);
               const data = frame.split('\n').filter(line => line.startsWith('data: ')).map(line => line.slice(6)).join('\n');
               if (!controller.signal.aborted && generation === this.generation) {
-                if (frame.includes('event: access_revoked')) { this.revoked(); return; }
+                if (frame.split('\n').filter(line => line.startsWith('event:')).at(-1)?.slice(6).trim() === 'access_revoked') { this.revoked(); return; }
                 if (data) this.render(JSON.parse(data));
               }
             }

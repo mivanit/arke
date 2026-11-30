@@ -554,6 +554,29 @@ def create_app(
             actor=actor(access),
         )
 
+    def control_response(
+        cid: str, request: Request, access: str | Principal
+    ) -> Response:
+        dashboard = app.state.dashboard
+        synchronizing = bool(dashboard and cid in dashboard.pending)
+        result: dict[str, Any] = {"ok": True, "id": cid, "synchronizing": synchronizing}
+        # An accepted command is not a grant to read its resulting conversation.
+        # Recheck after any awaited bus publication, which can outlive revocation.
+        if config.named_users:
+            try:
+                access = role(request, cid=cid)
+            except HTTPException:
+                access = ""
+        if access:
+            result["conversation"] = presented(
+                app.state.conversations.snapshot(cid), access
+            )
+        if synchronizing:
+            result["message"] = (
+                "Saved. Bus synchronization is pending; the service will retry."
+            )
+        return JSONResponse(result, status_code=202 if synchronizing else 200)
+
     @app.post("/api/conversations/{cid}/stop")
     @app.post("/api/conversations/{cid}/resume")
     @app.post("/api/conversations/{cid}/archive")
@@ -594,30 +617,20 @@ def create_app(
                 mode=data["mode"],
                 expected=data["expected_control"],
                 active=data["expected_active"],
+                actor=actor(access),
             )
         else:
-            getattr(manager, action)(cid, expected=data["expected_control"])
-        if human := actor(access):
-            manager.audit(cid, action, human, mode=data.get("mode"))
+            getattr(manager, action)(
+                cid, expected=data["expected_control"], actor=actor(access)
+            )
         dashboard = app.state.dashboard
         if dashboard:
             dashboard.pending[cid] = manager.control_token(cid)
             try:
                 await dashboard.project(cid)
             except Exception:  # noqa: BLE001 — durable intent survives a failed bus publication
-                return JSONResponse(
-                    {
-                        "conversation": presented(manager.snapshot(cid), access),
-                        "synchronizing": True,
-                        "message": "Saved. Bus synchronization is pending; the service will retry.",
-                    },
-                    status_code=202,
-                )
-        row = presented(manager.snapshot(cid), access)
-        return JSONResponse(
-            {"conversation": row, "synchronizing": row["synchronizing"]},
-            status_code=202 if row["synchronizing"] else 200,
-        )
+                return control_response(cid, request, access)
+        return control_response(cid, request, access)
 
     @app.post("/api/conversations/{cid}/requests/{rid}/{action}")
     async def queued(
@@ -626,13 +639,11 @@ def create_app(
         access = role(request, owner=True, cid=cid, permission="arke.agent.queue")
         manager: Conversations = app.state.conversations
         if action == "discard":
-            manager.discard(cid, rid)
+            manager.discard(cid, rid, actor=actor(access))
         elif action == "resolve":
-            manager.resolve(cid, rid)
+            manager.resolve(cid, rid, actor=actor(access))
         else:
             raise HTTPException(404)
-        if human := actor(access):
-            manager.audit(cid, action, human, request_id=rid)
         return {"ok": True}
 
     @app.post("/api/conversations/{cid}/approvals/{aid}")
@@ -653,9 +664,8 @@ def create_app(
             manager.audit(cid, "approval-delivered", human, approval_id=aid)
         return {"ok": True}
 
-    def legacy_authorize(request: Request) -> dict[str, str]:
+    def legacy_authorize(request: Request, path: str) -> dict[str, str]:
         access = identity(request)
-        path = request.url.path
         # Full bus views include private agent metadata. Give them explicitly;
         # ordinary members use the bounded project/chat APIs instead.
         required = {"arke.dashboard.read", "arke.chat.private"}
@@ -696,13 +706,14 @@ def create_app(
 
         def read() -> dict[str, Any]:
             with dashboard.bus.cond:
-                role(request, owner=True, permission="arke.project.read")
+                access = role(request, owner=True, permission="arke.project.read")
                 return {
+                    "can_send": permits(access, "arke.project.send"),
                     "projects": [
                         p
                         for p in dashboard.bus.project_tree()
                         if p["path"] in dashboard.bus.declared_projects
-                    ]
+                    ],
                 }
 
         return await dashboard.execution.call(read)
@@ -727,7 +738,7 @@ def create_app(
 
     @app.get("/api/project-messages")
     async def project_history(
-        request: Request, project: str, before: int = 0, since: int = 0
+        request: Request, project: str, before: int = 0, since: int | None = None
     ) -> dict[str, Any]:
         role(request, owner=True, permission="arke.project.read")
         dashboard = app.state.dashboard
@@ -736,28 +747,10 @@ def create_app(
 
         def read() -> dict[str, Any]:
             with dashboard.bus.cond:
-                role(request, owner=True, permission="arke.project.read")
-                if project not in dashboard.bus.declared_projects:
-                    raise HTTPException(404)
-                messages = dashboard.bus.log_view(
-                    {
-                        "project": project,
-                        "scope": "room",
-                        "before": str(before),
-                        "since": str(since),
-                        "limit": "100",
-                    }
-                )
-                return {
-                    "messages": [
-                        {
-                            k: v
-                            for k, v in m.items()
-                            if k in {"id", "ts", "from", "text", "author"}
-                        }
-                        for m in messages
-                    ]
-                }
+                access = role(request, owner=True, permission="arke.project.read")
+                return dashboard.bus.room_history(
+                    project, before=before, since=since
+                ) | {"can_send": permits(access, "arke.project.send")}
 
         return await dashboard.execution.call(read)
 

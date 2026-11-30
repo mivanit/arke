@@ -203,7 +203,15 @@ class Conversations:
         self._row(cid)
         return self.runtime.setdefault(cid, Runtime())
 
-    def _change(self, cid: str, **fields: Any) -> None:
+    def _change(
+        self,
+        cid: str,
+        *,
+        actor: dict[str, str] | None = None,
+        action: str = "",
+        details: dict[str, Any] | None = None,
+        **fields: Any,
+    ) -> None:
         if fields:
             with self.db:
                 self.db.execute(
@@ -212,6 +220,7 @@ class Conversations:
                     + " WHERE id=?",
                     (*fields.values(), cid),
                 )
+                self._write_audit(cid, action, actor, **(details or {}))
         rt = self._rt(cid)
         if fields.get("paused"):
             rt.control_revision += 1
@@ -230,9 +239,9 @@ class Conversations:
                 "UPDATE conversations SET shared=? WHERE id=?",
                 (int(profile in self.shared_profiles), cid),
             )
-            if actor:
-                self.audit(cid, "create", actor)
-            return cid
+            self._write_audit(cid, "create", actor)
+        self._change(cid)
+        return cid
 
     def _create(self, profile: str, name: str) -> str:
         if self.closed:
@@ -655,11 +664,23 @@ class Conversations:
             **self.history_page(cid, limit=history_limit),
         }
 
+    def _write_record(self, cid: str, request: str, event: Event) -> None:
+        """Insert inside the caller's transaction; never commit a surrounding change."""
+        self.db.execute(
+            "INSERT INTO history(conversation,request,kind,data,created) VALUES (?,?,?,?,?)",
+            (cid, request, event.kind, json.dumps(event.data), time.time()),
+        )
+
     def _record(self, cid: str, request: str, event: Event) -> None:
         with self.db:
-            self.db.execute(
-                "INSERT INTO history(conversation,request,kind,data,created) VALUES (?,?,?,?,?)",
-                (cid, request, event.kind, json.dumps(event.data), time.time()),
+            self._write_record(cid, request, event)
+
+    def _write_audit(
+        self, cid: str, action: str, actor: dict[str, str] | None, **details: Any
+    ) -> None:
+        if actor is not None:
+            self._write_record(
+                cid, "", Event("control", {"action": action, "actor": actor, **details})
             )
 
     def audit(
@@ -937,6 +958,7 @@ class Conversations:
         mode: str = "after_turn",
         expected: str | None = None,
         active: str | None = None,
+        actor: dict[str, str] | None = None,
     ) -> None:
         if mode not in ("after_turn", "now"):
             raise ValueError("stop mode must be after_turn or now")
@@ -945,6 +967,9 @@ class Conversations:
             raise Conflict("the targeted turn changed; refresh before stopping it")
         self._change(
             cid,
+            actor=actor,
+            action="stop",
+            details={"mode": mode},
             paused=1,
             state="interrupting"
             if rt.interrupting
@@ -969,7 +994,13 @@ class Conversations:
                 self._schedule_interrupt(cid)
         rt.wake.set()
 
-    def resume(self, cid: str, *, expected: str | None = None) -> None:
+    def resume(
+        self,
+        cid: str,
+        *,
+        expected: str | None = None,
+        actor: dict[str, str] | None = None,
+    ) -> None:
         rt = self._eligible(cid, "resume", expected)
         pending = frozenset(
             row[0]
@@ -987,6 +1018,7 @@ class Conversations:
                 "UPDATE conversations SET paused=0, state='idle', error='' WHERE id=?",
                 (cid,),
             )
+            self._write_audit(cid, "resume", actor)
         rt.control_revision += 1
         rt.resume_revision += 1
         rt.resumed_requests = pending
@@ -998,15 +1030,33 @@ class Conversations:
             raise
         rt.wake.set()
 
-    def archive(self, cid: str, *, expected: str | None = None) -> None:
+    def archive(
+        self,
+        cid: str,
+        *,
+        expected: str | None = None,
+        actor: dict[str, str] | None = None,
+    ) -> None:
         self._eligible(cid, "archive", expected)
-        self._change(cid, archived=1, paused=1, state="archived")
+        self._change(
+            cid, actor=actor, action="archive", archived=1, paused=1, state="archived"
+        )
 
-    def restore(self, cid: str, *, expected: str | None = None) -> None:
+    def restore(
+        self,
+        cid: str,
+        *,
+        expected: str | None = None,
+        actor: dict[str, str] | None = None,
+    ) -> None:
         self._eligible(cid, "restore", expected)
-        self._change(cid, archived=0, paused=1, state="paused")
+        self._change(
+            cid, actor=actor, action="restore", archived=0, paused=1, state="paused"
+        )
 
-    def discard(self, cid: str, request_id: str) -> None:
+    def discard(
+        self, cid: str, request_id: str, *, actor: dict[str, str] | None = None
+    ) -> None:
         self._row(cid)
         rt = self._rt(cid)
         with self.db:
@@ -1014,14 +1064,17 @@ class Conversations:
                 "UPDATE requests SET status='discarded' WHERE conversation=? AND id=? AND status IN ('queued','held')",
                 (cid, request_id),
             )
-        if not result.rowcount:
-            raise Conflict("only queued or held messages can be discarded")
+            if not result.rowcount:
+                raise Conflict("only queued or held messages can be discarded")
+            self._write_audit(cid, "discard", actor, request_id=request_id)
         rt.control_revision += 1
         if rt.redirect == request_id:
             rt.redirect = None
         self._change(cid)
 
-    def resolve(self, cid: str, request_id: str) -> None:
+    def resolve(
+        self, cid: str, request_id: str, *, actor: dict[str, str] | None = None
+    ) -> None:
         """Owner acknowledges an unknown outcome after inspecting native history; never retry it."""
         self._row(cid)
         with self.db:
@@ -1029,19 +1082,20 @@ class Conversations:
                 "UPDATE requests SET status='resolved' WHERE conversation=? AND id=? AND status='uncertain'",
                 (cid, request_id),
             )
-        if not result.rowcount:
-            raise Conflict("request is not uncertain")
+            if not result.rowcount:
+                raise Conflict("request is not uncertain")
+            self._write_audit(cid, "resolve", actor, request_id=request_id)
+            self._write_record(
+                cid,
+                request_id,
+                Event(
+                    "notice",
+                    {
+                        "text": "Operator resolved the uncertain outcome; request will not be replayed."
+                    },
+                ),
+            )
         self._rt(cid).control_revision += 1
-        self._record(
-            cid,
-            request_id,
-            Event(
-                "notice",
-                {
-                    "text": "Owner resolved the uncertain outcome; request will not be replayed."
-                },
-            ),
-        )
         self._change(cid)
 
     def _schedule_interrupt(self, cid: str) -> None:

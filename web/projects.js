@@ -22,21 +22,35 @@ class ArkeProjects extends HTMLElement {
       </section>`;
     this.$('room').onchange = () => { this.switchRoom(); };
     this.$('earlier').onclick = () => this.readEarlier();
-    this.$('latest').onclick = () => { this.browsing = false; this.messages.clear(); this.$('latest').hidden = true; clearTimeout(this.timer); this.poll(); };
+    this.$('latest').onclick = () => this.latest();
     this.shadowRoot.querySelector('form').onsubmit = e => { e.preventDefault(); this.send(); };
   }
   $(id) { return this.shadowRoot.getElementById(id); }
-  disconnectedCallback() { this.generation++; clearTimeout(this.timer); }
+  disconnectedCallback() { this.generation++; this.invalidateHistory(); }
+  invalidateHistory() {
+    this.historyEpoch = (this.historyEpoch || 0) + 1;
+    clearTimeout(this.timer); this.polling = null; this.refresh = false;
+    this.$('earlier').disabled = false;
+  }
+  controls() {
+    this.$('text').disabled = !this.canSend || !this.project;
+    this.$('send').disabled = !this.canSend || !this.project || this.sending;
+  }
   async open({ request, enabled, user = null, canSend = false }) {
-    this.generation++; clearTimeout(this.timer); this.request = request; this.user = user; this.canSend = canSend;
-    this.messages = new Map(); this.pending = null; this.project = null; this.browsing = false; this.$('latest').hidden = true;
+    if (enabled && this.enabled && user?.id === this.user?.id && request === this.request) {
+      this.user = user; this.canSend = canSend; this.controls(); return;
+    }
+    this.generation++; this.invalidateHistory(); this.request = request; this.user = user; this.canSend = canSend; this.enabled = enabled;
+    this.messages = new Map(); this.pending = null; this.project = null; this.browsing = false; this.sending = false; this.cursor = null;
+    this.$('latest').hidden = true; this.$('earlier').hidden = true;
     this.$('feed').replaceChildren(); this.$('text').value = ''; this.$('error').textContent = ''; this.$('room').replaceChildren();
-    this.$('text').disabled = !canSend; this.$('send').disabled = !canSend; this.$('send').textContent = 'Send'; this.$('earlier').hidden = true;
+    this.$('send').textContent = 'Send'; this.controls();
     if (!enabled) return;
     const generation = this.generation;
     try {
       const result = await request('/api/projects');
       if (generation !== this.generation) return;
+      this.canSend = result.can_send;
       this.$('room').replaceChildren(...result.projects.map(p => new Option(p.path, p.path)));
       if (result.projects.some(p => p.path === '/humans')) this.$('room').value = '/humans';
       this.switchRoom();
@@ -44,27 +58,41 @@ class ArkeProjects extends HTMLElement {
   }
   storageKey() { return 'arke.project.pending.' + (this.user?.id || 'legacy') + '.' + this.project; }
   switchRoom() {
-    this.generation++; clearTimeout(this.timer); this.project = this.$('room').value;
-    this.messages = new Map(); this.browsing = false; this.$('latest').hidden = true; this.$('feed').replaceChildren(); this.$('error').textContent = ''; this.$('earlier').hidden = true;
+    this.generation++; this.invalidateHistory(); this.project = this.$('room').value;
+    this.messages = new Map(); this.cursor = null; this.browsing = false; this.sending = false;
+    this.$('latest').hidden = true; this.$('feed').replaceChildren(); this.$('error').textContent = ''; this.$('earlier').hidden = true;
     try { this.pending = JSON.parse(sessionStorage.getItem(this.storageKey()) || 'null'); } catch { this.pending = null; }
     this.$('text').value = this.pending?.text || '';
     this.$('send').textContent = this.pending ? 'Retry same message' : 'Send';
-    this.$('send').disabled = !this.canSend || !this.project;
-    if (this.project) this.poll();
+    this.controls();
+    if (this.project) this.pollSoon();
   }
-  error(error) {
+  latest() {
+    this.invalidateHistory(); this.browsing = false; this.messages.clear(); this.cursor = null;
+    this.$('feed').replaceChildren(); this.$('latest').hidden = true; this.$('earlier').hidden = true;
+    this.pollSoon();
+  }
+  error(error, reading = true) {
     this.$('error').textContent = error.message;
-    if (error.status === 401 || error.status === 403) {
+    if (error.status === 401 || (reading && error.status === 403)) {
       this.open({ request: this.request, enabled: false });
       this.dispatchEvent(new CustomEvent('access-revoked', { bubbles: true, composed: true }));
     }
   }
   render(messages, older = false) {
-    const feed = this.$('feed'), atEnd = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 60;
+    const feed = this.$('feed'), height = feed.scrollHeight, top = feed.scrollTop;
+    const atEnd = height - feed.clientHeight - top < 60;
     for (const message of messages) this.messages.set(message.id, message);
-    // Bound memory and DOM on an unattended tab. Older history remains pageable.
     const sorted = [...this.messages.values()].sort((a,b) => a.id-b.id);
-    const keep = older ? sorted.slice(0, 300) : sorted.slice(-300);
+    const ordered = older ? sorted : sorted.reverse(), keep = [];
+    let bytes = 0;
+    // Bound both records and payload retained by an unattended tab.
+    for (const message of ordered) {
+      const size = new TextEncoder().encode(JSON.stringify(message)).length;
+      if (keep.length && (keep.length >= 300 || bytes + size > 1024 * 1024)) break;
+      keep.push(message); bytes += size;
+    }
+    if (!older) keep.reverse();
     this.messages = new Map(keep.map(m => [m.id, m]));
     feed.replaceChildren(...keep.map(m => {
       const article = document.createElement('article'), author = document.createElement('strong'), text = document.createElement('p'), time = document.createElement('time');
@@ -72,29 +100,52 @@ class ArkeProjects extends HTMLElement {
       text.textContent = m.text; time.textContent = new Date(m.ts * 1000).toLocaleString();
       article.append(author, text, time); return article;
     }));
-    if (atEnd && !older) feed.scrollTop = feed.scrollHeight;
+    if (older) feed.scrollTop = Math.max(0, top + feed.scrollHeight - height);
+    else if (atEnd) feed.scrollTop = feed.scrollHeight;
+    return keep.length < sorted.length;
+  }
+  pollSoon() {
+    clearTimeout(this.timer);
+    if (this.polling) { this.refresh = true; return; }
+    this.timer = setTimeout(() => this.poll(), 0);
   }
   async poll() {
-    const generation = this.generation;
+    if (this.polling || !this.enabled || !this.project) return;
+    const generation = this.generation, epoch = this.historyEpoch, token = {};
+    this.polling = token; this.refresh = false;
+    let more = false;
     try {
-      const result = await this.request('/api/project-messages?project=' + encodeURIComponent(this.project));
-      if (generation !== this.generation) return;
+      // Browsing old history still checks access, without downloading the latest page repeatedly.
+      const url = this.browsing ? '/api/projects' : '/api/project-messages?project=' + encodeURIComponent(this.project) + (this.cursor === null ? '' : '&since=' + this.cursor);
+      const result = await this.request(url);
+      if (generation !== this.generation || epoch !== this.historyEpoch) return;
+      this.canSend = result.can_send; this.controls();
       if (!this.browsing) {
-        if (result.messages.some(m => !this.messages.has(m.id))) this.render(result.messages);
-        this.$('earlier').hidden = !this.messages.size || result.messages.length < 100;
+        if (this.cursor === null) this.$('earlier').hidden = !result.has_earlier;
+        if (result.messages.length && this.render(result.messages)) this.$('earlier').hidden = false;
+        this.cursor = result.cursor; more = result.has_more;
       }
-    } catch (error) { if (generation === this.generation) this.error(error); }
-    if (generation === this.generation) this.timer = setTimeout(() => this.poll(), 2000);
+    } catch (error) { if (generation === this.generation && epoch === this.historyEpoch) this.error(error); }
+    finally {
+      if (this.polling === token) {
+        this.polling = null;
+        this.timer = setTimeout(() => this.poll(), this.refresh || more ? 0 : 2000);
+      }
+    }
   }
   async readEarlier() {
-    const generation = this.generation, before = Math.min(...this.messages.keys());
+    if (this.$('earlier').disabled || !this.messages.size) return;
+    this.invalidateHistory();
+    const generation = this.generation, epoch = this.historyEpoch, before = Math.min(...this.messages.keys());
     this.browsing = true; this.$('latest').hidden = false; this.$('earlier').disabled = true;
+    this.pollSoon();
     try {
       const result = await this.request('/api/project-messages?project=' + encodeURIComponent(this.project) + '&before=' + before);
-      if (generation !== this.generation) return;
-      this.render(result.messages, true); this.$('earlier').hidden = result.messages.length < 100;
-    } catch (error) { if (generation === this.generation) this.error(error); }
-    finally { if (generation === this.generation) this.$('earlier').disabled = false; }
+      if (generation !== this.generation || epoch !== this.historyEpoch) return;
+      this.canSend = result.can_send; this.controls();
+      this.render(result.messages, true); this.$('earlier').hidden = !result.has_earlier;
+    } catch (error) { if (generation === this.generation && epoch === this.historyEpoch) this.error(error); }
+    finally { if (generation === this.generation && epoch === this.historyEpoch) this.$('earlier').disabled = false; }
   }
   async send() {
     if (this.$('send').disabled) return;
@@ -105,22 +156,23 @@ class ArkeProjects extends HTMLElement {
       try { sessionStorage.setItem(this.storageKey(), JSON.stringify(this.pending)); } catch { /* memory only */ }
     }
     const generation = this.generation, key = this.storageKey(), pending = this.pending, request = this.request;
-    this.$('send').disabled = true;
+    this.sending = true; this.controls();
     try {
       await request('/api/project-messages', { method: 'POST', body: JSON.stringify(pending) });
       try { if (JSON.parse(sessionStorage.getItem(key) || 'null')?.request_id === pending.request_id) sessionStorage.removeItem(key); } catch { /* memory only */ }
       if (generation !== this.generation) return;
-      this.pending = null; this.browsing = false; this.$('latest').hidden = true; if (this.$('text').value === pending.text) this.$('text').value = '';
+      this.pending = null; if (this.$('text').value === pending.text) this.$('text').value = '';
       this.$('send').textContent = 'Send'; this.$('error').textContent = '';
-      clearTimeout(this.timer); this.poll();
+      if (this.browsing) this.latest(); else this.pollSoon();
     } catch (error) {
       if (generation !== this.generation) return;
       if (error.status && error.status < 500) {
         this.pending = null; try { sessionStorage.removeItem(key); } catch { /* memory only */ }
       }
       this.$('send').textContent = this.pending ? 'Retry same message' : 'Send';
-      this.error(error);
-    } finally { if (generation === this.generation) this.$('send').disabled = !this.canSend; }
+      if (error.status === 403) this.canSend = false;
+      this.error(error, false);
+    } finally { if (generation === this.generation) { this.sending = false; this.controls(); } }
   }
 }
 customElements.define('arke-projects', ArkeProjects);
