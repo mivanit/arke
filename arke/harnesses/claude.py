@@ -23,6 +23,7 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk.types import StreamEvent, ToolUseBlock
 
+from ..diagnostics import ExecutionFailure, StderrTail
 from .base import (
     SERVICE_MCP_SERVER,
     SERVICE_MCP_TOOLS,
@@ -36,8 +37,10 @@ from .events import READ_BATCH, EventBuffer, EventOverflow, event_buffer
 
 
 class Claude:
-    def __init__(self, launch: Launch) -> None:
+    def __init__(self, launch: Launch, *, service_tools: bool = False) -> None:
         self.launch = launch
+        self.service_tools = service_tools
+        self.diagnostics = StderrTail()
         self.client: ClaudeSDKClient | None = None
         self.requests: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.events: EventBuffer[Event] = event_buffer()
@@ -49,7 +52,7 @@ class Claude:
         if self.events.failure is not None:
             return PermissionResultDeny(message="Native event delivery failed")
         if (
-            self.launch.service_tools
+            self.service_tools
             and SERVICE_MCP_SERVER in self.launch.mcp_servers
             and name
             in {f"mcp__{SERVICE_MCP_SERVER}__{tool}" for tool in SERVICE_MCP_TOOLS}
@@ -103,6 +106,18 @@ class Claude:
             )
 
     async def open(self, native_id: str | None) -> str | None:
+        try:
+            return await self._open(native_id)
+        except Exception as exc:
+            await self.diagnostics.settle()
+            self.diagnostics.report("Claude initialization")
+            if isinstance(exc, (SubscriptionRequired, ValueError)):
+                raise
+            raise ExecutionFailure(
+                "Claude initialization failed; check its installation and the private service log."
+            ) from None
+
+    async def _open(self, native_id: str | None) -> str | None:
         native_reference(native_id)
         env = subscription_environment("claude")
         executable = self.launch.executable or shutil.which("claude")
@@ -116,15 +131,27 @@ class Claude:
             cwd=self.launch.cwd,
             env=env,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
+        self.diagnostics.start(process.stderr)
         try:
-            stdout, _ = await asyncio.wait_for(process.communicate(), 20)
+            assert process.stdout is not None
+            stdout = bytearray()
+            async with asyncio.timeout(20):
+                while chunk := await process.stdout.read(4096):
+                    stdout.extend(chunk)
+                    if len(stdout) > 65536:
+                        raise ExecutionFailure(
+                            "Claude login status exceeded its output limit"
+                        )
+                await process.wait()
         except BaseException:
             if process.returncode is None:
                 process.kill()
             await process.wait()
             raise
+        finally:
+            await self.diagnostics.close()
         status = json.loads(stdout or b"{}")
         if (
             process.returncode
@@ -132,7 +159,7 @@ class Claude:
             or not status.get("loggedIn")
         ):
             raise SubscriptionRequired(
-                "Claude needs subscription authentication; run claude auth login on the host"
+                "Claude needs subscription authentication; sign in using the profile's native home (see the container login recipe for container profiles)"
             )
         options = ClaudeAgentOptions(
             cwd=str(self.launch.cwd),
@@ -146,6 +173,7 @@ class Claude:
             ),
             permission_mode="default",
             can_use_tool=self._permission,
+            stderr=self.diagnostics.feed,
             include_partial_messages=True,
             mcp_servers=self.launch.mcp_servers,
             extra_args={"strict-mcp-config": None},

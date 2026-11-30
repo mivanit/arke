@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from arke.execution import ExecutionContext
 from arke.harnesses import Launch
 from arke.runner import Runner, validate_isolation
 from arke.webapp import create_app
@@ -245,9 +246,9 @@ def test_shared_workspace_excludes_effective_local_native_root(
 
 def test_launch_rechecks_protected_mounts(tmp_path: Path) -> None:
     profile = launch(tmp_path)
-    profile = replace(profile, protected_paths=(profile.cwd / "owner.key",))
+    context = ExecutionContext(protected_paths=(profile.cwd / "owner.key",))
     with pytest.raises(ValueError, match="overlaps"):
-        Runner(profile).command()
+        Runner(profile, context).command()
 
 
 def test_shared_workspace_excludes_retired_profiles_native_history(

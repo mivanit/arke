@@ -306,9 +306,14 @@ async def check() -> None:
                 flush=True,
             )
         from tests.native_mcp import check as mcp_check
+        from tests.native_mcp import check_delegation
 
         for harness in ("claude", "codex"):
             await mcp_check(directory / (harness + "-mcp"), harness)
+            for mode in ("approval", "automatic"):
+                await check_delegation(
+                    directory / f"{harness}-delegation-{mode}", harness, mode
+                )
 
 
 if __name__ == "__main__":

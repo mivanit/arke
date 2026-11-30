@@ -8,15 +8,15 @@ import hmac
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
+from .execution import ExecutionContext
 from .harnesses import Adapter, Launch
-from .harnesses.base import native_data_paths
+from .harnesses.base import native_data_paths, owner_native_paths
 from .runner import Runner, validate_isolation
 from .sessions import Conflict, Conversations
 from .webconfig import WebConfig, load
@@ -41,8 +41,7 @@ def shared_protected_paths(
     """Inventory known private native storage, including retired launch profiles."""
     paths = list(protected)
     # Also protect the current owner's native stores used by terminal agents.
-    for harness in ("claude", "codex"):
-        paths.extend(native_data_paths(Launch(harness, Path.cwd())))
+    paths.extend(owner_native_paths(Path.cwd()))
     for name, profile in config.profiles.items():
         if name != config.shared_profile:
             paths.extend(native_data_paths(profile))
@@ -122,7 +121,7 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
         ).fetchone()
         proposed_shared = old_shared[0] if old_shared else None
 
-        def validate_launch(launch: Launch) -> Launch:
+        def validate_launch(launch: Launch, context: ExecutionContext) -> Launch:
             paths = protected
             if config.chat_key and launch is shared_launch:
                 paths = shared_protected_paths(
@@ -137,21 +136,26 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
                             f"shared mounts must be exclusive of private native history and service state: {exc}"
                         ) from exc
                     raise
-            return replace(launch, protected_paths=paths)
+            context.protected_paths = paths
+            return launch
 
         # Validate before get_or_create_shared commits its new identity. Invalid
         # configuration can then be corrected without abandoning the database.
         for launch in config.profiles.values():
-            validate_launch(launch)
+            validate_launch(launch, ExecutionContext())
         if config.shared_profile:
             app.state.shared = manager.get_or_create_shared(
                 config.shared_profile, config.title
             )
 
-        async def prepare_launch(cid: str, launch: Launch) -> Launch:
-            checked = validate_launch(launch)
+        async def prepare_launch(
+            cid: str, launch: Launch, context: ExecutionContext
+        ) -> Launch:
+            checked = validate_launch(launch, context)
             if app.state.dashboard:
-                checked = await app.state.dashboard.prepare_launch(cid, checked)
+                checked = await app.state.dashboard.prepare_launch(
+                    cid, checked, context
+                )
             return checked
 
         manager.prepare_launch = prepare_launch
@@ -172,7 +176,7 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 
 def create_app(
-    config: WebConfig, factory: Callable[[Launch], Adapter] = Runner
+    config: WebConfig, factory: Callable[[Launch, ExecutionContext], Adapter] = Runner
 ) -> FastAPI:
     """Build the API; mounting hosts must explicitly enter service_lifespan(app)."""
     app = FastAPI(

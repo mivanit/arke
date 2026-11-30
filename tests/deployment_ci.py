@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -27,6 +28,7 @@ import httpx
 import uvicorn
 
 from arke.delegation import Delegation
+from arke.execution import ExecutionContext
 from arke.harnesses import Launch
 from arke.runner import Runner
 from arke.webapp import create_app, server_config
@@ -203,7 +205,7 @@ runpy.run_module('tests.native_execution', run_name='__main__')
 async def serving(
     config: WebConfig, runners: list[Runner], *, local: bool = False
 ) -> AsyncGenerator[str]:
-    def factory(launch: Launch) -> Runner:
+    def factory(launch: Launch, context: ExecutionContext) -> Runner:
         # Only our scripted executable runs in this mode. The production
         # container path remains the default and keeps its removal assertions.
         runner = (
@@ -213,10 +215,11 @@ async def serving(
                     runner="local",
                     native_home=None,
                     executable=str(launch.cwd / "native-fixture"),
-                )
+                ),
+                context,
             )
             if local
-            else OfflineRunner(launch)
+            else OfflineRunner(launch, context)
         )
         runners.append(runner)
         return runner
@@ -378,6 +381,80 @@ async def managed(
     )
 
 
+async def crash_container(image: str, root: Path) -> None:
+    """Kill the owning supervisor, not the worker; require actual container exit."""
+    root.mkdir()
+    workspace, home = root / "workspace", root / "home"
+    workspace.mkdir()
+    home.mkdir()
+    fixtures(workspace, "codex")
+    ready = root / "container.txt"
+    script = """
+import asyncio, sys
+from pathlib import Path
+from arke.harnesses import Launch
+from tests.deployment_ci import OfflineRunner
+async def main():
+    runner = OfflineRunner(Launch('codex', Path(sys.argv[1]), runner='container', native_home=Path(sys.argv[2]), image=sys.argv[3], executable='/workspace/native-fixture'))
+    try:
+        await runner.open(None)
+        Path(sys.argv[4]).write_text(runner.container)
+        await asyncio.sleep(120)
+    finally:
+        await runner.close()
+asyncio.run(main())
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        str(workspace),
+        str(home),
+        image,
+        str(ready),
+        start_new_session=True,
+    )
+    name = None
+    try:
+        async with asyncio.timeout(100):
+            while not ready.exists():
+                assert process.returncode is None, "crash probe failed at startup"
+                await asyncio.sleep(0.05)
+        name = ready.read_text()
+        process.kill()
+        await process.wait()
+        async with asyncio.timeout(30):
+            while True:
+                probe = await asyncio.create_subprocess_exec(
+                    "docker",
+                    "ps",
+                    "-aq",
+                    "--filter",
+                    "name=^/" + name + "$",
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                output, _ = await probe.communicate()
+                assert probe.returncode == 0
+                if not output.strip():
+                    break
+                await asyncio.sleep(0.1)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        await process.wait()
+        if name is not None:
+            cleanup = await asyncio.create_subprocess_exec(
+                "docker",
+                "rm",
+                "-f",
+                name,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(cleanup.wait(), 15)
+    print("Passed container cleanup after abrupt supervisor death.", flush=True)
+
+
 async def check(image: str, root: Path, *, local: bool = False) -> None:
     # Do not inherit vendor overrides, owner homes, proxy credentials or bus IDs.
     env = {
@@ -401,6 +478,7 @@ async def check(image: str, root: Path, *, local: bool = False) -> None:
     if not local:
         boundary_check(image, root)
         await image_probes(image, root / "image")
+        await crash_container(image, root / "crash")
     for harness in ("claude", "codex"):
         for dashboard in (False, True):
             await managed(

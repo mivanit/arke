@@ -586,3 +586,53 @@ file); absent an override, an explicit `bus_config` supplies its own asset setti
 a bus config the default is `.local/web` beside the web config. Downloaded scripts are
 protected from shared worker mounts. `make check-assets` verifies downloads without starting
 a service, creating keys, or accessing native accounts. See README.md for dependency recipes.
+
+## Managed-service operation and release checks
+
+The [managed systemd example and deployment recipe](examples/systemd/README.md)
+cover replacing the existing bus process, preserving hook access, worker-image
+updates, stopped backups, and rollback. The original installer still installs the
+original bus. No setup command installs the managed unit automatically.
+
+`Launch` contains owner configuration only. Managed execution factories now accept
+`(launch, context)`, where `ExecutionContext` carries temporary host callbacks,
+protected paths, and failure notification. An embedding factory must call
+`context.fail(error)` when its execution becomes unusable, including while idle,
+and its `close()` must confirm resource cleanup. The manager pauses on that signal;
+it never silently replaces the worker or retries a submitted turn. Native adapters
+remain usable independently through their existing turn interface. Only the trusted
+worker grants native preauthorization after injecting the reserved service tools.
+
+Production workers bound cleanup on supervisor EOF. Local cleanup terminates the
+owned process group; it cannot contain tools deliberately detaching into another
+session, simultaneous loss of both owners, or a stuck process outside cooperative
+cleanup. Use the service cgroup and container deployment for stronger ownership.
+Private subprocess diagnostics are bounded and retained in operator logs on failure,
+not appended to shared conversation errors or history.
+
+The deployment CI probe additionally tests actual native delegation tools for both
+CLIs in approval and automatic modes. Its parent uses the real service/manager and
+native MCP path; child execution is inert in this probe. Separate container/browser
+checks exercise actual worker containers. A hard-crash container probe verifies
+removal after supervisor death. All these checks use synthetic state and no model
+credentials or paid requests.
+
+An additional explicit Codex subscription check uses two existing dedicated native
+homes inside this repository:
+
+```bash
+uv run --locked --all-extras python -m tests.subscription_delegation \
+  --parent-home .local/acceptance-parent-native \
+  --child-home .local/acceptance-child-native \
+  --image arke-agent:local --use-subscription
+```
+
+Prepare both native logins using the container login recipe first. The check does
+not sign in or copy credentials. It uses those homes for new test histories, and
+removes its temporary service/workspaces afterwards; the native homes remain yours.
+It checks image, Docker and login readiness before any model turn, then targets four
+Codex turns: parent creation, child result, parent restart/recall, child restart/recall.
+The parent stays paused while its child sends mail, avoiding an unintended extra
+turn. Browser owner elevation and ordinary tool approvals use the production UI.
+Unexpected extra turns fail instead of retrying. This check consumes subscription
+capacity and is never part of pytest, Make's ordinary checks, or CI.

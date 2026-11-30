@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -36,16 +36,6 @@ class Launch:
     runner: str = "local"
     image: str = "arke-agent:local"
     native_home: Path | None = None
-    bus_call: Callable[[str, dict[str, Any]], Any] | None = field(
-        default=None, repr=False, compare=False
-    )
-    agent_call: Callable[[str, dict[str, Any]], Any] | None = field(
-        default=None, repr=False, compare=False
-    )
-    # Set by the worker only after injecting its reserved service MCP server.
-    # It permits calling that server; the supervisor still authorizes operations.
-    service_tools: bool = field(default=False, repr=False, compare=False)
-    protected_paths: tuple[Path, ...] = field(default=(), repr=False, compare=False)
 
 
 def native_data_paths(launch: Launch) -> tuple[Path, ...]:
@@ -74,6 +64,15 @@ def native_data_paths(launch: Launch) -> tuple[Path, ...]:
     if launch.harness == "claude":
         roots += ((home / ".claude.json").resolve(),)
     return roots
+
+
+def owner_native_paths(cwd: Path) -> tuple[Path, ...]:
+    """Protect defaults AND overrides; these are not saved execution bindings."""
+    home = Path.home()
+    paths = [home / ".codex", home / ".claude", home / ".claude.json"]
+    for harness in ("codex", "claude"):
+        paths.extend(native_data_paths(Launch(harness, cwd)))
+    return tuple(dict.fromkeys(path.resolve() for path in paths))
 
 
 @dataclass

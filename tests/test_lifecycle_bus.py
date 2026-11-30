@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from arke.dashboard import Dashboard
+from arke.execution import ExecutionContext
 from arke.harnesses import Launch
 from arke.sessions import Conversations
 from tests.test_conversation_web import config
@@ -124,7 +125,9 @@ def test_canceled_callback_cannot_commit_after_archive_and_restore(
         cid = manager.create("code")
         entered, release = threading.Event(), threading.Event()
         try:
-            await dashboard.prepare_launch(cid, manager.profiles["code"])
+            await dashboard.prepare_launch(
+                cid, manager.profiles["code"], ExecutionContext()
+            )
             token = dashboard.capabilities[cid]
 
             def delayed() -> object:
@@ -148,7 +151,9 @@ def test_canceled_callback_cannot_commit_after_archive_and_restore(
             manager.restore(cid)
             await dashboard.project(cid)
             # Even a new worker token must not revive a callback from the old one.
-            await dashboard.prepare_launch(cid, manager.profiles["code"])
+            await dashboard.prepare_launch(
+                cid, manager.profiles["code"], ExecutionContext()
+            )
             assert dashboard.capabilities[cid] != token
             release.set()
             await dashboard.execution.drain()
@@ -370,14 +375,16 @@ def test_late_archive_publication_cannot_revoke_new_worker(
 
             monkeypatch.setattr(dashboard, "project", delayed)
             preparing = asyncio.create_task(
-                dashboard.prepare_launch(cid, manager.profiles["code"])
+                dashboard.prepare_launch(
+                    cid, manager.profiles["code"], (context := ExecutionContext())
+                )
             )
             await entered.wait()
             dashboard.ensure_agent(old_archive)
             release.set()
-            launch = await preparing
-            assert launch.bus_call is not None
-            await launch.bus_call("list", {})
+            await preparing
+            assert context.bus_call is not None
+            await context.bus_call("list", {})
         finally:
             release.set()
             await manager.close()

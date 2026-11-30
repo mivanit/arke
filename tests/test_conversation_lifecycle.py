@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from arke.execution import ExecutionContext
 from arke.harnesses import Event, Launch
 from arke.sessions import Conflict, Conversations
 from arke.webapp import create_app
@@ -24,7 +25,9 @@ def test_graceful_stop_keeps_approval_and_queue_until_explicit_resume(
         second = FakeAdapter(first.launch)
         adapters = iter([first, second])
         manager = Conversations(
-            tmp_path / "state.db", {"code": first.launch}, lambda _: next(adapters)
+            tmp_path / "state.db",
+            {"code": first.launch},
+            lambda _, context: next(adapters),
         )
         cid = manager.create("code")
         try:
@@ -81,10 +84,12 @@ def test_stop_before_submission_preserves_safe_queue(
 
         fake = Preparing(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
 
-        async def prepare(cid: str, launch: Launch) -> Launch:
+        async def prepare(
+            cid: str, launch: Launch, context: ExecutionContext
+        ) -> Launch:
             if phase == "prepare":
                 entered.set()
                 await asyncio.Event().wait()
@@ -127,7 +132,7 @@ def test_stop_now_before_native_ack_never_replays(
 
         fake = LateAck(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -164,7 +169,7 @@ def test_stop_preserves_redirect_and_held_work(tmp_path: Path) -> None:
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -197,7 +202,7 @@ def test_controls_reject_stale_clicks_and_wait_for_cleanup(tmp_path: Path) -> No
 
         fake = SlowClose(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -348,7 +353,7 @@ def test_stop_now_rejects_approval_while_interrupt_is_pending(tmp_path: Path) ->
 
         fake = DelayedInterrupt(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -407,7 +412,7 @@ def test_rejected_stop_preserves_runtime_and_control_token(tmp_path: Path) -> No
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -465,7 +470,7 @@ def test_retirement_hook_failure_still_closes_native_execution(tmp_path: Path) -
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
 

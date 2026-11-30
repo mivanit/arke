@@ -1,0 +1,18 @@
+[Unit]
+Description=Arke managed agents and message bus
+
+[Service]
+Type=exec
+# Adjust these absolute paths, and PATH if Docker/native CLIs live elsewhere.
+WorkingDirectory=%h/arke
+ExecStart=%h/arke/.venv/bin/arke-web --config %h/arke/.local/agents.toml
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+UMask=0077
+Restart=on-failure
+RestartSec=5
+# Give the supervisor first opportunity to drain HTTP and close native workers.
+KillMode=mixed
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target

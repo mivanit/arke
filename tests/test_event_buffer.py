@@ -10,10 +10,18 @@ from typing import Any, cast
 
 import pytest
 
+from arke.execution import ExecutionContext
 from arke.harnesses import Event, Launch
 from arke.harnesses.events import EventOverflow, event_buffer, native_buffer
 from arke.runner import Runner
 from arke.wire import MAX_FRAME, PipeWriter, encode_frame
+
+
+class ReaderRunner(Runner):
+    """Protocol-only fake process; resource ownership has real-process tests."""
+
+    async def _close(self) -> None:
+        pass
 
 
 def test_preview_bursts_coalesce_without_crossing_durable_records() -> None:
@@ -75,7 +83,7 @@ def test_durable_overflow_preserves_accepted_records_and_separate_failure() -> N
 
 def test_runner_reader_handles_bursts_with_concurrent_consumer(tmp_path: Path) -> None:
     async def scenario() -> None:
-        runner = Runner(Launch("codex", tmp_path))
+        runner = ReaderRunner(Launch("codex", tmp_path))
         source = asyncio.StreamReader()
         frames: list[dict[str, Any]] = [
             {"event": {"kind": "delta", "data": {"text": "x"}}} for _ in range(500)
@@ -106,7 +114,7 @@ def test_runner_reader_handles_bursts_with_concurrent_consumer(tmp_path: Path) -
         assert [e.data["text"] for e in received if e.kind == "message"] == [
             str(i) for i in range(200)
         ]
-        with pytest.raises(ConnectionError, match="disconnected"):
+        with pytest.raises(ConnectionError, match="Worker connection ended"):
             await runner._call("interrupt", {})
 
     asyncio.run(scenario())
@@ -114,7 +122,7 @@ def test_runner_reader_handles_bursts_with_concurrent_consumer(tmp_path: Path) -
 
 def test_control_reply_does_not_wait_for_event_consumer(tmp_path: Path) -> None:
     async def scenario() -> None:
-        runner = Runner(Launch("codex", tmp_path))
+        runner = ReaderRunner(Launch("codex", tmp_path))
         runner.events = event_buffer(max_items=3)
         runner.events.put_nowait(Event("message", {"text": "one"}))
         runner.events.put_nowait(Event("approval", {"request_id": "pending"}))
@@ -198,7 +206,7 @@ def test_bus_callback_is_awaited_and_oversized_reply_is_explicit(
             async def drain(self) -> None:
                 pass
 
-        runner = Runner(Launch("codex", tmp_path, bus_call=callback))
+        runner = Runner(Launch("codex", tmp_path), ExecutionContext(bus_call=callback))
         runner.process = cast(
             asyncio.subprocess.Process, SimpleNamespace(stdin=Input())
         )

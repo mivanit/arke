@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
 import socket
 import struct
 import sys
@@ -18,6 +19,12 @@ from .harnesses import Adapter, Launch, adapter
 from .harnesses.base import SERVICE_MCP_SERVER
 from .harnesses.events import READ_BATCH
 from .wire import MAX_FRAME, PipeWriter, encode_frame
+
+WORKER_SHUTDOWN_GRACE = 12.0
+
+
+class WorkerShutdownTimeout(RuntimeError):
+    """Executable bootstrap must exit without awaiting stuck task cancellation."""
 
 
 async def serve() -> None:
@@ -111,10 +118,7 @@ async def serve() -> None:
                 if native is not None:
                     raise RuntimeError("worker already opened")
                 launch = Launch(
-                    **(
-                        params["launch"]
-                        | {"cwd": Path(params["launch"]["cwd"]), "service_tools": False}
-                    )
+                    **(params["launch"] | {"cwd": Path(params["launch"]["cwd"])})
                 )
                 if SERVICE_MCP_SERVER in launch.mcp_servers:
                     raise ValueError(
@@ -147,12 +151,15 @@ async def serve() -> None:
                     launch = replace(
                         launch,
                         mcp_servers=servers,
-                        service_tools="agent" in host_namespaces,
                     )
                 external_sandbox = params.get("external_sandbox", False)
                 if type(external_sandbox) is not bool:
                     raise ValueError("external_sandbox must be a boolean")
-                native = adapter(launch, external_sandbox=external_sandbox)
+                native = adapter(
+                    launch,
+                    external_sandbox=external_sandbox,
+                    service_tools="agent" in host_namespaces,
+                )
                 result = await native.open(params["native_id"])
             elif native is None:
                 raise RuntimeError("worker has not opened")
@@ -208,23 +215,57 @@ async def serve() -> None:
             tasks.add(task)
             task.add_done_callback(tasks.discard)
     finally:
-        if socket_server is not None:
-            socket_server.close()
-            await socket_server.wait_closed()
-        for task in tasks:
-            task.cancel()
-        if turn is not None:
-            turn.cancel()
-        await asyncio.gather(*tasks, *([turn] if turn else []), return_exceptions=True)
-        try:
+        closing = True
+
+        async def cleanup() -> None:
+            if socket_server is not None:
+                socket_server.close()
+                await socket_server.wait_closed()
+            for task in tasks:
+                task.cancel()
+            if turn is not None:
+                turn.cancel()
+            await asyncio.gather(
+                *tasks, *([turn] if turn else []), return_exceptions=True
+            )
             if native is not None:
                 await native.close()
+
+        finalizing = asyncio.create_task(cleanup())
+        try:
+            done, _ = await asyncio.wait({finalizing}, timeout=WORKER_SHUTDOWN_GRACE)
+            if not done:
+                finalizing.cancel()
+                raise WorkerShutdownTimeout("Worker cleanup exceeded its deadline")
+            finalizing.result()
         finally:
             output.close()
 
 
+async def owned_serve() -> None:
+    """Executable-only fallback: never signal an embedding caller's group.
+
+    Termination is inside the coroutine, before asyncio.run can wait indefinitely
+    for cancellation-resistant native tasks. The supervisor receives close ACK
+    before stdin EOF; a successful cleanup need not have exit code zero.
+    """
+    pid = os.getpid()
+    owned = os.getpgrp() == pid and os.getsid(0) == pid
+    try:
+        await serve()
+    except WorkerShutdownTimeout:
+        if not owned:
+            # Docker init may own our process group. Exit the worker so the
+            # container namespace can be torn down, without signalling its group.
+            os._exit(1)
+        raise
+    finally:
+        if owned and os.getpgrp() == pid and os.getsid(0) == pid:
+            os.killpg(pid, signal.SIGKILL)
+
+
 def main() -> None:
-    asyncio.run(serve())
+    asyncio.run(owned_serve())
 
 
 if __name__ == "__main__":

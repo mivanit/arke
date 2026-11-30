@@ -5,7 +5,9 @@ from .base import Adapter, Event, Launch, SubscriptionRequired
 __all__ = ["Adapter", "Event", "Launch", "SubscriptionRequired", "adapter"]
 
 
-def adapter(launch: Launch, *, external_sandbox: bool = False) -> Adapter:
+def adapter(
+    launch: Launch, *, external_sandbox: bool = False, service_tools: bool = False
+) -> Adapter:
     """Open a native adapter in this process.
 
     Only set external_sandbox when the caller already isolated this process.
@@ -18,9 +20,11 @@ def adapter(launch: Launch, *, external_sandbox: bool = False) -> Adapter:
     if launch.harness == "claude":
         from .claude import Claude
 
-        return Claude(launch)
+        return Claude(launch, service_tools=service_tools)
     if launch.harness == "codex":
         from .codex import Codex
 
-        return Codex(launch, external_sandbox=external_sandbox)
+        return Codex(
+            launch, external_sandbox=external_sandbox, service_tools=service_tools
+        )
     raise ValueError(f"unsupported harness: {launch.harness}")

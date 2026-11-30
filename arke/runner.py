@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import os
 import signal
 import sys
@@ -18,6 +19,8 @@ from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from .diagnostics import ExecutionFailure, StderrTail
+from .execution import ExecutionContext
 from .harnesses import Event, Launch
 from .harnesses.base import native_data_paths
 from .harnesses.events import READ_BATCH, EventBuffer, event_buffer
@@ -55,14 +58,16 @@ def validate_isolation(launch: Launch, protected: Sequence[Path]) -> None:
 class Runner:
     """Adapter proxy with one owned process group/container and bounded shutdown."""
 
-    def __init__(self, launch: Launch) -> None:
+    def __init__(self, launch: Launch, context: ExecutionContext | None = None) -> None:
         self.launch = launch
+        self.context = context if context is not None else ExecutionContext()
         self.process: asyncio.subprocess.Process | None = None
         self.reader: asyncio.Task[None] | None = None
         self.pending: dict[int, asyncio.Future[Any]] = {}
         self.events: EventBuffer[Event] = event_buffer()
         self.failure: Exception | None = None
         self.callbacks: set[asyncio.Task[None]] = set()
+        self.diagnostics = StderrTail()
         self.sequence = 0
         self.container: str | None = None
         self._closing: asyncio.Task[None] | None = None
@@ -73,7 +78,7 @@ class Runner:
             return [sys.executable, "-m", "arke.worker"]
         if self.launch.runner != "container":
             raise ValueError("runner must be local or container")
-        validate_isolation(self.launch, self.launch.protected_paths)
+        validate_isolation(self.launch, self.context.protected_paths)
         assert self.launch.native_home is not None
         self.container = "arke-worker-" + uuid.uuid4().hex
         return [
@@ -137,7 +142,7 @@ class Runner:
 
     async def _host_tool(self, message: dict[str, Any], namespace: str) -> None:
         callback = (
-            self.launch.bus_call if namespace == "bus" else self.launch.agent_call
+            self.context.bus_call if namespace == "bus" else self.context.agent_call
         )
         request, response = namespace + "_request", namespace + "_reply"
         try:
@@ -160,7 +165,9 @@ class Runner:
 
     async def _read(self) -> None:
         assert self.process is not None and self.process.stdout is not None
-        failure: Exception = ConnectionError("native worker disconnected")
+        failure: Exception = ConnectionError(
+            "Worker connection ended; check the service log and worker installation."
+        )
         batch = 0
         try:
             while line := await self.process.stdout.readline():
@@ -204,16 +211,51 @@ class Runner:
                 if not future.done():
                     future.set_exception(failure)
             self.events.fail(failure)
+            if self._closing is None:
+                await self.diagnostics.settle()
+                self.diagnostics.report("worker connection")
+                self.context.fail(failure)
+                self._start_close()
+
+    def _start_close(self) -> asyncio.Task[None]:
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close())
+            self._closing.add_done_callback(self._closed)
+        return self._closing
+
+    @staticmethod
+    def _closed(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logging.getLogger(__name__).error("Worker cleanup failed: %s", error)
 
     async def open(self, native_id: str | None) -> str | None:
+        try:
+            return await self._open(native_id)
+        except FileNotFoundError:
+            raise ExecutionFailure(
+                "Worker executable is missing; check Python/Docker installation and the service PATH."
+            ) from None
+        except TimeoutError:
+            await self.diagnostics.settle()
+            self.diagnostics.report("worker startup timeout")
+            raise ExecutionFailure(
+                "Worker initialization timed out; check the service log, native login, and MCP configuration."
+            ) from None
+        except Exception:
+            await self.diagnostics.settle()
+            self.diagnostics.report("worker startup")
+            raise
+
+    async def _open(self, native_id: str | None) -> str | None:
         self.process = await asyncio.create_subprocess_exec(
             *self.command(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
             limit=MAX_FRAME,
         )
+        self.diagnostics.start(self.process.stderr)
         self.reader = asyncio.create_task(self._read())
         launch = {
             "harness": self.launch.harness,
@@ -229,8 +271,8 @@ class Runner:
                 {
                     "launch": launch,
                     "native_id": native_id,
-                    "bus": self.launch.bus_call is not None,
-                    "agent_tools": self.launch.agent_call is not None,
+                    "bus": self.context.bus_call is not None,
+                    "agent_tools": self.context.agent_call is not None,
                     # This is execution context, never an owner/chat profile setting.
                     "external_sandbox": self.container is not None,
                 },
@@ -256,9 +298,7 @@ class Runner:
 
     async def close(self) -> None:
         # A cancelled caller must not cancel the task that owns process cleanup.
-        if self._closing is None:
-            self._closing = asyncio.create_task(self._close())
-        await asyncio.shield(self._closing)
+        await asyncio.shield(self._start_close())
 
     async def _close(self) -> None:
         if self.process is None:
@@ -283,31 +323,49 @@ class Runner:
             except TimeoutError:
                 removal_error = RuntimeError("could not confirm worker process exit")
             if self.container:
-                cleanup = await asyncio.create_subprocess_exec(
-                    "docker",
-                    "rm",
-                    "-f",
-                    self.container,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
+                cleanup = None
                 try:
+                    cleanup = await asyncio.create_subprocess_exec(
+                        "docker",
+                        "rm",
+                        "-f",
+                        self.container,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
                     async with asyncio.timeout(5):
                         _, stderr = await cleanup.communicate()
                     if cleanup.returncode and b"No such container" not in stderr:
+                        detail = StderrTail()
+                        detail.data.extend(stderr[-8192:])
+                        detail.report("container removal")
                         removal_error = RuntimeError(
                             "could not confirm worker container removal"
                         )
                 except TimeoutError:
+                    assert cleanup is not None
                     cleanup.kill()
                     await cleanup.wait()
                     removal_error = RuntimeError("worker container removal timed out")
+                except OSError:
+                    removal_error = ExecutionFailure(
+                        "Could not run Docker cleanup; check its installation and the service PATH"
+                    )
+            await self.diagnostics.close()
             if self.reader:
                 self.reader.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self.reader
             for task in list(self.callbacks):
                 task.cancel()
-            await asyncio.gather(*self.callbacks, return_exceptions=True)
+            if self.callbacks:
+                done, pending = await asyncio.wait(self.callbacks, timeout=1)
+                for task in done:
+                    if not task.cancelled():
+                        task.exception()
+                if pending:
+                    removal_error = ExecutionFailure(
+                        "Host tool cleanup could not be confirmed"
+                    )
             if removal_error:
                 raise removal_error

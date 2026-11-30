@@ -244,8 +244,17 @@ def test_claude_auth_and_owner_callback(
     class Auth:
         returncode = 0
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return json.dumps({"loggedIn": True, "authMethod": "api_key"}).encode(), b""
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(
+                json.dumps({"loggedIn": True, "authMethod": "api_key"}).encode()
+            )
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+
+        async def wait(self) -> int:
+            return 0
 
     async def spawn(*args: Any, **kwargs: Any) -> Auth:
         return Auth()

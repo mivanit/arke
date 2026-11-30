@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from arke.execution import ExecutionContext
 from arke.webapp import create_app
 from tests.test_conversation_web import CHAT, OWNER, config
 from tests.test_sessions import FakeAdapter
@@ -32,7 +33,10 @@ def test_dashboard_bus_scopes_and_paused_mail(
         dashboard = app.state.dashboard
         assert client.portal is not None
         client.portal.call(
-            dashboard.prepare_launch, cid, app.state.conversations.profiles["code"]
+            dashboard.prepare_launch,
+            cid,
+            app.state.conversations.profiles["code"],
+            ExecutionContext(),
         )
         cap = {"Authorization": "Bearer " + dashboard.capabilities[cid]}
         assert (
@@ -157,10 +161,12 @@ def test_full_queue_does_not_block_startup_or_other_agent_mail(tmp_path: Path) -
             assert dashboard.bus.agents["managed-" + second]["inbox"]
             # An agent created after startup has working tools before the next poll.
             third = manager.create("code")
-            launch = await dashboard.prepare_launch(third, manager.profiles["code"])
-            assert launch.bus_call is not None
-            await launch.bus_call("list", {})
-            inbox = await launch.bus_call("inbox", {})
+            await dashboard.prepare_launch(
+                third, manager.profiles["code"], (context := ExecutionContext())
+            )
+            assert context.bus_call is not None
+            await context.bus_call("list", {})
+            inbox = await context.bus_call("inbox", {})
             assert inbox["delivery"]["ids"] == []
         finally:
             dashboard.stop_event.set()
@@ -286,7 +292,9 @@ def test_long_polls_have_separate_capacity_and_shutdown_wakes_them(
         )
         dashboard = Dashboard(config(tmp_path, bus_config=config_file), manager)
         cid = manager.create("code")
-        await dashboard.prepare_launch(cid, manager.profiles["code"])
+        await dashboard.prepare_launch(
+            cid, manager.profiles["code"], ExecutionContext()
+        )
         agent = dashboard.bus.agents["managed-" + cid]
         pending = [
             asyncio.create_task(

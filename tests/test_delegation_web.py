@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from arke.delegation import Delegation
+from arke.execution import ExecutionContext
 from arke.harnesses import Launch
 from arke.webapp import create_app
 from arke.webconfig import WebConfig
@@ -50,8 +51,8 @@ def configuration(tmp_path: Path, mode: str, dashboard: bool = False) -> WebConf
 def application(config: WebConfig) -> tuple[FastAPI, dict[Path, list[FakeAdapter]]]:
     workers: dict[Path, list[FakeAdapter]] = {}
 
-    def factory(launch: Launch) -> FakeAdapter:
-        worker = FakeAdapter(launch)
+    def factory(launch: Launch, context: ExecutionContext) -> FakeAdapter:
+        worker = FakeAdapter(launch, context)
         workers.setdefault(launch.cwd, []).append(worker)
         return worker
 
@@ -64,7 +65,7 @@ async def request_child(
     manager = app.state.conversations
     workspace = manager.profiles["parent"].cwd
     await until(lambda: workspace in workers and manager._rt(parent).started)
-    call = workers[workspace][-1].launch.agent_call
+    call = workers[workspace][-1].context.agent_call
     assert call is not None
     return await call(
         "request",
@@ -239,7 +240,7 @@ def test_paused_child_receives_terminal_mail_and_replies_after_owner_resume(
 
         async def exchange() -> None:
             await until(lambda: app.state.conversations._rt(cid).started)
-            call = workers[config.profiles["child"].cwd][-1].launch.bus_call
+            call = workers[config.profiles["child"].cwd][-1].context.bus_call
             assert call is not None
             inbox = await call("inbox", {})
             assert "Please check this detail" in json.dumps(inbox)

@@ -46,7 +46,7 @@ async def call(
 ) -> dict[str, Any]:
     adapter = manager._rt(cid).adapter
     assert isinstance(adapter, FakeAdapter)
-    launch = adapter.launch
+    launch = adapter.context
     assert launch.agent_call is not None
     return await launch.agent_call(
         "request",
@@ -63,7 +63,7 @@ def test_modes_and_scoped_result(tmp_path: Path, mode: str) -> None:
             if mode == "disabled":
                 adapter = manager._rt(parent).adapter
                 assert isinstance(adapter, FakeAdapter)
-                assert adapter.launch.agent_call is None
+                assert adapter.context.agent_call is None
                 with pytest.raises(ValueError, match="does not allow"):
                     manager.request_agent(
                         parent,
@@ -86,7 +86,7 @@ def test_modes_and_scoped_result(tmp_path: Path, mode: str) -> None:
             await until(lambda: manager._rt(child).started)
             child_adapter = manager._rt(child).adapter
             assert isinstance(child_adapter, FakeAdapter)
-            assert child_adapter.launch.agent_call is None
+            assert child_adapter.context.agent_call is None
             with pytest.raises(Conflict, match="cannot delegate"):
                 manager.request_agent(
                     child,
@@ -258,9 +258,9 @@ def test_stop_retires_creation_before_native_cleanup(tmp_path: Path) -> None:
         parent = await start(manager)
         adapter = manager._rt(parent).adapter
         assert (
-            isinstance(adapter, FakeAdapter) and adapter.launch.agent_call is not None
+            isinstance(adapter, FakeAdapter) and adapter.context.agent_call is not None
         )
-        stale = adapter.launch.agent_call
+        stale = adapter.context.agent_call
         try:
             manager.stop(parent, mode="after_turn")
             with pytest.raises(Conflict, match="cannot delegate"):
@@ -295,9 +295,9 @@ def test_redirect_rejects_creation_from_interrupted_turn(tmp_path: Path) -> None
             adapter = manager._rt(parent).adapter
             assert (
                 isinstance(adapter, FakeAdapter)
-                and adapter.launch.agent_call is not None
+                and adapter.context.agent_call is not None
             )
-            callback = adapter.launch.agent_call
+            callback = adapter.context.agent_call
             manager.submit(
                 parent,
                 "redirect",

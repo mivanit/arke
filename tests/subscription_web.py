@@ -15,12 +15,13 @@ import shutil
 import socket
 import sys
 import tempfile
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
 
+from arke.execution import ExecutionContext
 from arke.harnesses import Launch
 from arke.runner import Runner
 from arke.webapp import create_app, server_config
@@ -41,11 +42,14 @@ server.run()
 
 
 @asynccontextmanager
-async def serving(config: WebConfig) -> AsyncGenerator[tuple[str, list[Runner]]]:
+async def serving(
+    config: WebConfig,
+    runner_factory: Callable[[Launch, ExecutionContext], Runner] = Runner,
+) -> AsyncGenerator[tuple[str, list[Runner]]]:
     runners: list[Runner] = []
 
-    def factory(launch: Launch) -> Runner:
-        runner = Runner(launch)
+    def factory(launch: Launch, context: ExecutionContext) -> Runner:
+        runner = runner_factory(launch, context)
         runners.append(runner)
         return runner
 

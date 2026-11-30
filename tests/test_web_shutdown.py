@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 import uvicorn
 
+from arke.execution import ExecutionContext
 from arke.sessions import Conversations
 from arke.webapp import HTTP_DRAIN_TIMEOUT, create_app, server_config
 from tests.test_conversation_web import OWNER, config
@@ -20,8 +21,8 @@ def test_shutdown_with_open_sse_and_running_agent(tmp_path: Path) -> None:
         settings = config(tmp_path)
         adapters: list[FakeAdapter] = []
 
-        def factory(launch: object) -> FakeAdapter:
-            fake = FakeAdapter(settings.profiles["code"])
+        def factory(launch: object, context: ExecutionContext) -> FakeAdapter:
+            fake = FakeAdapter(settings.profiles["code"], context)
             adapters.append(fake)
             return fake
 

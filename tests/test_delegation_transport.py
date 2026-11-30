@@ -18,6 +18,7 @@ from claude_agent_sdk import (
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from arke.execution import ExecutionContext
 from arke.harnesses import Launch
 from arke.harnesses.claude import Claude
 from arke.harnesses.codex import Codex
@@ -50,12 +51,8 @@ def test_worker_injection_preauthorizes_service_call(
 
     async def scenario() -> None:
         runner = Runner(
-            Launch(
-                harness,
-                tmp_path,
-                executable=str(path),
-                agent_call=lambda operation, data: {},
-            )
+            Launch(harness, tmp_path, executable=str(path)),
+            ExecutionContext(agent_call=lambda operation, data: {}),
         )
         try:
             await runner.open(None)
@@ -114,13 +111,10 @@ def test_agent_socket_dispatch_is_independent_of_bus(
 
     async def scenario() -> None:
         runner = Runner(
-            Launch(
-                "codex",
-                tmp_path,
-                executable=str(native),
-                agent_call=agent_call,
-                bus_call=bus_call if with_bus else None,
-            )
+            Launch("codex", tmp_path, executable=str(native)),
+            ExecutionContext(
+                agent_call=agent_call, bus_call=bus_call if with_bus else None
+            ),
         )
         try:
             await runner.open(None)
@@ -151,11 +145,11 @@ def test_reserved_service_server_cannot_be_replaced(
     async def scenario() -> None:
         runner = Runner(
             Launch(
-                "codex",
-                tmp_path,
-                mcp_servers={"arke_agents": {"command": "untrusted"}},
-                agent_call=(lambda operation, data: {}) if enabled else None,
-            )
+                "codex", tmp_path, mcp_servers={"arke_agents": {"command": "untrusted"}}
+            ),
+            ExecutionContext(
+                agent_call=(lambda operation, data: {}) if enabled else None
+            ),
         )
         try:
             with pytest.raises(
@@ -187,12 +181,8 @@ def test_codex_only_preauthorizes_injected_service_tools(
 ) -> None:
     async def scenario() -> None:
         native = Codex(
-            Launch(
-                "codex",
-                tmp_path,
-                service_tools=enabled,
-                mcp_servers={"arke_agents": {}},
-            )
+            Launch("codex", tmp_path, mcp_servers={"arke_agents": {}}),
+            service_tools=enabled,
         )
         native.thread = "thread"
         writes: list[dict[str, Any]] = []
@@ -267,12 +257,8 @@ def test_claude_only_preauthorizes_injected_service_tools(
 ) -> None:
     async def scenario() -> None:
         native = Claude(
-            Launch(
-                "claude",
-                tmp_path,
-                service_tools=enabled,
-                mcp_servers={"arke_agents": {}},
-            )
+            Launch("claude", tmp_path, mcp_servers={"arke_agents": {}}),
+            service_tools=enabled,
         )
         pending = asyncio.create_task(
             native._permission(name, {"profile": "helper"}, ToolPermissionContext())

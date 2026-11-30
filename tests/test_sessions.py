@@ -11,13 +11,15 @@ from typing import Any, cast
 
 import pytest
 
+from arke.execution import ExecutionContext
 from arke.harnesses import Event, Launch
 from arke.sessions import Conflict, Conversations
 
 
 class FakeAdapter:
-    def __init__(self, launch: Launch) -> None:
+    def __init__(self, launch: Launch, context: ExecutionContext | None = None) -> None:
         self.launch = launch
+        self.context = context if context is not None else ExecutionContext()
         self.sent: list[str] = []
         self.events: asyncio.Queue[Event | Exception] = asyncio.Queue()
         self.interrupts = 0
@@ -65,7 +67,7 @@ def test_serial_queue_redirect_and_receipts(tmp_path: Path) -> None:
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "sessions.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "sessions.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -108,7 +110,7 @@ def test_restart_pauses_queue_and_does_not_retry_uncertain_send(tmp_path: Path) 
         launch = Launch("codex", tmp_path)
         first = FakeAdapter(launch)
         manager = Conversations(
-            tmp_path / "state.db", {"code": launch}, lambda _: first
+            tmp_path / "state.db", {"code": launch}, lambda _, context: first
         )
         cid = manager.create("code")
         manager.submit(cid, "one", "possibly delivered")
@@ -119,7 +121,7 @@ def test_restart_pauses_queue_and_does_not_retry_uncertain_send(tmp_path: Path) 
         await manager.close()
         second = FakeAdapter(launch)
         manager = Conversations(
-            tmp_path / "state.db", {"code": launch}, lambda _: second
+            tmp_path / "state.db", {"code": launch}, lambda _, context: second
         )
         try:
             assert manager.snapshot(cid)["paused"]
@@ -150,7 +152,7 @@ def test_late_approvals_cannot_authorize_next_turn(tmp_path: Path) -> None:
     async def scenario() -> None:
         fake = FakeAdapter(Launch("claude", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -194,7 +196,7 @@ def test_single_owner_and_changed_workspace(tmp_path: Path) -> None:
         other.mkdir()
         fake = FakeAdapter(Launch("codex", other))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         try:
             manager.submit(cid, "one", "hello")
@@ -213,7 +215,7 @@ def test_redirect_holds_only_older_messages(tmp_path: Path, older: bool) -> None
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -248,7 +250,7 @@ def test_full_queue_still_accepts_redirect(tmp_path: Path) -> None:
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -290,7 +292,7 @@ def test_unfinished_interrupt_pauses_without_running_redirect(
     async def scenario() -> None:
         fake = StuckAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -318,7 +320,7 @@ def test_held_requests_survive_restart(tmp_path: Path) -> None:
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         manager.submit(cid, "first", "first")
@@ -331,7 +333,7 @@ def test_held_requests_survive_restart(tmp_path: Path) -> None:
         await manager.close()
         new = FakeAdapter(fake.launch)
         manager = Conversations(
-            tmp_path / "state.db", {"code": new.launch}, lambda _: new
+            tmp_path / "state.db", {"code": new.launch}, lambda _, context: new
         )
         try:
             assert manager.snapshot(cid)["paused"] and manager.snapshot(cid)["held"]
@@ -385,7 +387,7 @@ def test_cancelled_close_caller_does_not_abandon_cleanup(tmp_path: Path) -> None
     async def scenario() -> None:
         fake = SlowClose(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         manager.submit(cid, "first", "first")
@@ -421,7 +423,7 @@ def test_shutdown_cancels_open_and_releases_database(
     async def scenario() -> None:
         fake = StuckOpen(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         manager.submit(cid, "first", "first")
@@ -478,7 +480,7 @@ def test_failed_cleanup_keeps_exclusive_ownership(tmp_path: Path) -> None:
     async def scenario() -> None:
         fake = FailedClose(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         manager.submit(cid, "first", "first")
@@ -505,7 +507,7 @@ def test_turn_finishing_during_redirect_does_not_interrupt_next_turn(
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         try:
@@ -543,7 +545,7 @@ def test_execution_binding_cannot_change_on_resume_or_sharing(
         )
         fake = FakeAdapter(changed)
         manager = Conversations(
-            tmp_path / "state.db", {"code": changed}, lambda _: fake
+            tmp_path / "state.db", {"code": changed}, lambda _, context: fake
         )
         try:
             with pytest.raises(ValueError, match="execution binding changed"):
@@ -602,7 +604,7 @@ def test_known_cleanup_failure_rejects_before_saving_or_holding_input(
     async def scenario() -> None:
         fake = FailedClose(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         manager.submit(cid, "first", "first")
@@ -645,7 +647,7 @@ def test_failure_after_commit_preserves_accepted_request_id(
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         schedule = manager._ensure_worker
@@ -684,7 +686,9 @@ def test_worker_retirement_owns_readiness_and_ignores_stale_callback(
         second = FakeAdapter(first.launch)
         adapters = iter([first, second])
         manager = Conversations(
-            tmp_path / "state.db", {"code": first.launch}, lambda _: next(adapters)
+            tmp_path / "state.db",
+            {"code": first.launch},
+            lambda _, context: next(adapters),
         )
         cid = manager.create("code")
         finished: list[asyncio.Task[None]] = []
@@ -757,12 +761,14 @@ def test_async_launch_preparation_finishes_before_native_open(tmp_path: Path) ->
     async def scenario() -> None:
         fake = FakeAdapter(Launch("codex", tmp_path))
         manager = Conversations(
-            tmp_path / "state.db", {"code": fake.launch}, lambda _: fake
+            tmp_path / "state.db", {"code": fake.launch}, lambda _, context: fake
         )
         cid = manager.create("code")
         preparing, release = asyncio.Event(), asyncio.Event()
 
-        async def prepare(cid: str, launch: Launch) -> Launch:
+        async def prepare(
+            cid: str, launch: Launch, context: ExecutionContext
+        ) -> Launch:
             preparing.set()
             await release.wait()
             return launch

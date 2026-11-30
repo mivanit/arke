@@ -8,6 +8,7 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
+from ..diagnostics import ExecutionFailure, StderrTail
 from .base import (
     SERVICE_MCP_SERVER,
     SERVICE_MCP_TOOLS,
@@ -65,8 +66,16 @@ def subscription_config(config: dict[str, Any]) -> None:
 
 
 class Codex:
-    def __init__(self, launch: Launch, *, external_sandbox: bool = False) -> None:
+    def __init__(
+        self,
+        launch: Launch,
+        *,
+        external_sandbox: bool = False,
+        service_tools: bool = False,
+    ) -> None:
         self.launch = launch
+        self.service_tools = service_tools
+        self.diagnostics = StderrTail()
         self.external_sandbox = external_sandbox
         self.process: asyncio.subprocess.Process | None = None
         self.reader: asyncio.Task[None] | None = None
@@ -136,6 +145,18 @@ class Codex:
             self.events.fail(failure)
 
     async def open(self, native_id: str | None) -> str:
+        try:
+            return await self._open(native_id)
+        except Exception as exc:
+            await self.diagnostics.settle()
+            self.diagnostics.report("Codex initialization")
+            if isinstance(exc, (SubscriptionRequired, ValueError)):
+                raise
+            raise ExecutionFailure(
+                "Codex initialization failed; check its installation and the private service log."
+            ) from None
+
+    async def _open(self, native_id: str | None) -> str:
         native_reference(native_id)
         env = subscription_environment("codex")
         command = [
@@ -172,9 +193,10 @@ class Codex:
             env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
             limit=8 * 1024 * 1024,
         )
+        self.diagnostics.start(self.process.stderr)
         self.reader = asyncio.create_task(self._read())
         await self._call(
             "initialize", {"clientInfo": {"name": "arke", "version": "0.2.0"}}
@@ -189,7 +211,7 @@ class Codex:
         account = await self._call("account/read", {"refreshToken": False})
         if (account.get("account") or {}).get("type") != "chatgpt":
             raise SubscriptionRequired(
-                "Codex needs a ChatGPT subscription login; run codex login on the host"
+                "Codex needs a ChatGPT subscription login; sign in using the profile's native home (see the container login recipe for container profiles)"
             )
         params: dict[str, Any] = {
             "cwd": str(self.launch.cwd),
@@ -297,7 +319,7 @@ class Codex:
                 request_id = str(message["id"])
                 self.requests[request_id] = (message["id"], method, params)
                 if (
-                    self.launch.service_tools
+                    self.service_tools
                     and SERVICE_MCP_SERVER in self.launch.mcp_servers
                     and mcp_tool_approval(method, params)
                     and params.get("serverName") == SERVICE_MCP_SERVER
@@ -417,6 +439,7 @@ class Codex:
             except TimeoutError:
                 self.process.kill()
                 await self.process.wait()
+        await self.diagnostics.close()
         if self.reader is not None:
             self.reader.cancel()
             with contextlib.suppress(asyncio.CancelledError):

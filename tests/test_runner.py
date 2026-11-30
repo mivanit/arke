@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from arke.execution import ExecutionContext
 from arke.harnesses import Event, Launch
 from arke.runner import Runner
 from tests.native_fixtures import CLAUDE_FIXTURE, CODEX_FIXTURE
@@ -216,7 +217,8 @@ def test_worker_forwards_only_injected_bus_callback(
     async def scenario() -> None:
         factory = Runner if same_user else DifferentUser
         runner = factory(
-            Launch("codex", tmp_path, executable=str(path), bus_call=bus_call)
+            Launch("codex", tmp_path, executable=str(path)),
+            ExecutionContext(bus_call=bus_call),
         )
         try:
             await runner.open(None)
