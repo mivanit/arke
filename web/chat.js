@@ -12,34 +12,89 @@ export class ArkeChat extends HTMLElement {
     super();
     this.attachShadow({ mode: 'open' });
     this.shadowRoot.innerHTML = `<style>
-      :host { display:block; min-width:0; font:15px/1.5 system-ui,sans-serif; }
+      :host { display:block; min-width:0; height:100%; font:14px/1.6 system-ui,-apple-system,sans-serif; color:var(--ink,#202633);
+        --chat-surface:var(--surface,#fff); --chat-soft:var(--soft,#f0f2f6); --chat-line:var(--line,#e1e5ec); --chat-muted:var(--muted,#667085); --chat-accent:var(--accent,#365acb); }
       * { box-sizing:border-box; } [hidden] { display:none!important; }
-      h2 { margin:0; font-size:20px; } small { opacity:.7; overflow-wrap:anywhere; }
-      button,textarea,input { font:inherit; color:inherit; border:1px solid #80808055; border-radius:6px; padding:8px; background:Canvas; }
-      button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; }
-      textarea { display:block; width:100%; resize:vertical; min-height:85px; }
-      #history { max-height:58vh; min-height:160px; overflow:auto; padding:12px 0; }
-      article { padding:10px 14px; margin:10px 0; border-left:3px solid #80808055; }
-      article[data-kind=user] { border-color:#426cdb; } article p, pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:4px 0; }
-      pre { font-size:12px; max-height:250px; overflow:auto; }
-      .actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:10px 0; }
-      #error { color:light-dark(#aa2419,#ff9c93); white-space:pre-wrap; }
-      #queue, #approvals { margin:12px 0; } .pending { padding:12px; border:1px solid #80808055; border-radius:6px; margin:8px 0; }
-      label { display:block; margin:8px 0; } label input { display:block; width:100%; }
-      #preview { white-space:pre-wrap; opacity:.8; } #status { font-weight:600; }
-      dialog { max-width:min(900px,90vw); max-height:85vh; color:inherit; background:Canvas; border:1px solid #80808055; border-radius:6px; }
-      dialog pre { max-height:65vh; }
+      h2,p { margin:0; } h2 { font-size:17px; line-height:1.4; letter-spacing:-.02em; overflow-wrap:anywhere; }
+      button,textarea,input { font:inherit; color:inherit; }
+      button { cursor:pointer; border:1px solid var(--chat-line); border-radius:8px; padding:6px 11px; background:var(--chat-surface); font-size:12px; font-weight:550; }
+      button:hover { background:var(--chat-soft); border-color:var(--chat-muted); } button:disabled { opacity:.45; cursor:default; }
+      :focus-visible { outline:2px solid var(--chat-accent); outline-offset:3px; }
+      .conversation { height:100%; min-height:420px; display:flex; flex-direction:column; background:var(--chat-surface); border:1px solid var(--chat-line); border-radius:14px; overflow:hidden; box-shadow:0 2px 8px #10182803; }
+      .conversation-header { padding:20px 26px 16px; border-bottom:1px solid var(--chat-line); flex:none; }
+      .title-row { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; } .identity { min-width:0; }
+      #cwd { display:block; margin-top:4px; font-size:11px; color:var(--chat-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:55vw; }
+      .execution-controls { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+      #resume { background:var(--chat-accent); border-color:var(--chat-accent); color:var(--chat-surface); }
+      #stop-now { color:light-dark(#9f3b32,#ffb4ab); }
+      #status { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--chat-muted); margin-top:12px; }
+      #status::before { content:''; width:6px; height:6px; flex:none; border-radius:50%; background:#8793a6; }
+      #status[data-state=running]::before { background:#3a9c79; } #status[data-state=paused]::before { background:#ce9740; }
+      #status[data-state=approval]::before { background:#ce9740; }
+      #error:empty { display:none; } #error { color:light-dark(#b42318,#ffb4ab); background:light-dark(#fff5f3,#362423); border-bottom:1px solid var(--chat-line); padding:12px 26px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
+      .thread { display:flex; flex-direction:column; flex:1; min-height:100px; position:relative; }
+      .history-navigation { display:flex; gap:8px; padding:0 26px; } .history-navigation:has(button:not([hidden])) { padding-top:12px; }
+      #history { flex:1; overflow:auto; min-height:0; padding:20px max(26px, calc((100% - 780px) / 2)); scrollbar-width:thin; overscroll-behavior:contain; }
+      article { margin:0 0 22px; overflow-wrap:anywhere; }
+      article small { display:block; margin-bottom:6px; font-size:11px; color:var(--chat-muted); font-weight:600; }
+      article p, pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
+      article[data-kind=user] { width:fit-content; max-width:88%; margin-left:auto; padding:12px 16px; border:1px solid var(--chat-line); background:var(--chat-soft); border-radius:14px 14px 3px 14px; }
+      article[data-kind=message] { padding:4px 0; }
+      article[data-kind=completed], article[data-kind=approval], article[data-kind=started], article[data-kind=session] { margin:8px 0 20px; font-size:11px; color:var(--chat-muted); }
+      article[data-kind=completed] small { font-weight:400; margin:0; }
+      article[data-kind=tool] { padding:10px 14px; background:var(--chat-soft); border-radius:8px; font-size:12px; }
+      article[data-kind=tool] > small { display:none; } summary { cursor:pointer; color:var(--chat-muted); }
+      pre { font:12px/1.6 ui-monospace,SFMono-Regular,monospace; max-height:220px; overflow:auto; }
+      details pre { margin-top:10px; }
+      #empty { padding:38px 26px; text-align:center; color:var(--chat-muted); margin:auto; }
+      #empty strong { display:block; color:inherit; font-size:18px; margin-bottom:8px; font-weight:500; }
+      #empty p { font-size:13px; max-width:320px; margin:auto; }
+      #preview:empty { display:none; } #preview { white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; max-height:22vh; padding:14px max(26px, calc((100% - 780px) / 2)); color:var(--chat-muted); }
+      #preview::before { content:'Agent is responding'; display:block; font-size:11px; margin-bottom:8px; color:var(--chat-accent); }
+      .attention { max-height:32vh; overflow:auto; padding:0 26px; flex:none; }
+      .pending { padding:14px 16px; border:1px solid var(--chat-line); border-radius:10px; margin-bottom:12px; font-size:13px; }
+      .pending b { font-size:12px; } .pending p { margin:6px 0 10px; white-space:pre-wrap; overflow-wrap:anywhere; }
+      #approvals .pending { border-color:light-dark(#e4c992,#7a653b); background:light-dark(#fffbf2,#302b20); }
+      .pending pre { margin:10px 0; } .actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+      .pending .actions button:first-child { background:var(--chat-accent); color:var(--chat-surface); border-color:var(--chat-accent); }
+      label { display:block; font-size:12px; color:var(--chat-muted); } .pending label { margin:10px 0; }
+      label input:not([type=checkbox]) { display:block; width:100%; padding:8px; border:1px solid var(--chat-line); border-radius:6px; background:var(--chat-surface); }
+      #compose { flex:none; padding:12px 26px 18px; }
+      .composer { border:1px solid var(--chat-line); border-radius:12px; padding:12px 14px 10px; background:var(--chat-surface); box-shadow:0 2px 8px #10182805; }
+      .composer:focus-within { border-color:var(--chat-accent); box-shadow:0 0 0 2px color-mix(in srgb,var(--chat-accent) 10%,transparent); }
+      textarea { display:block; width:100%; resize:none; height:68px; max-height:180px; border:0; padding:0; background:transparent; outline:none; line-height:1.6; }
+      textarea:focus-visible { outline:none; } textarea::placeholder { color:var(--chat-muted); }
+      .compose-actions { display:flex; justify-content:space-between; align-items:center; gap:12px; padding-top:8px; }
+      #interrupt-label { display:flex; gap:7px; align-items:center; font-size:11px; }
+      input[type=checkbox] { width:14px; height:14px; margin:0; accent-color:var(--chat-accent); }
+      #send { margin-left:auto; background:var(--chat-accent); border-color:var(--chat-accent); color:var(--chat-surface); padding:7px 16px; }
+      .compose-footnote { display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px 12px; margin-top:8px; font-size:10px; color:var(--chat-muted); }
+      .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+      dialog { width:min(800px,90vw); max-height:85vh; padding:24px; color:inherit; background:var(--chat-surface); border:1px solid var(--chat-line); border-radius:12px; box-shadow:0 20px 80px #0004; }
+      dialog::backdrop { background:#10182866; } dialog pre { max-height:65vh; margin-top:16px; }
+      @media (prefers-color-scheme:dark) { :host { --chat-surface:var(--surface,#1c2028); --chat-soft:var(--soft,#272d38); --chat-line:var(--line,#323a48); --chat-muted:var(--muted,#a1abbd); --chat-accent:var(--accent,#9bb0ff); color:var(--ink,#e8ebf2); } }
+      @media(max-width:760px) { .conversation-header { padding:16px; } #history { padding:18px 16px; } #compose { padding:10px 12px 12px; } .attention { padding:0 12px; } .title-row { flex-wrap:wrap; gap:10px; } #cwd { max-width:75vw; } .execution-controls { justify-content:flex-start; } #preview { padding:12px 16px; } .keyboard-hint { display:none; } h2 { font-size:16px; } }
     </style>
-    <h2 id="name"></h2><small id="cwd"></small><p id="status" aria-live="polite"></p>
-    <p id="error" role="alert"></p><button id="earlier" hidden>Earlier messages</button> <button id="latest" hidden>Latest messages</button>
-    <div id="history" role="log" aria-label="Conversation"></div><div id="preview"></div>
-    <div id="approvals"></div><div id="queue"></div>
-    <form id="compose"><label>Message<textarea id="message" required maxlength="100000"></textarea></label>
-      <div class="actions"><button id="send" type="submit">Send</button><label><input type="checkbox" id="interrupt"> Interrupt and redirect</label><button type="button" id="stop" hidden>Stop after this turn</button><button type="button" id="stop-now" hidden>Stop now</button><button type="button" id="resume" hidden>Resume queue</button></div>
-    </form><dialog id="detail"><button id="close-detail">Close</button><pre id="detail-text"></pre></dialog>`;
+    <section class="conversation" aria-label="Agent conversation">
+      <div class="conversation-header"><div class="title-row"><div class="identity"><h2 id="name"></h2><small id="cwd"></small></div><div class="execution-controls"><button type="button" id="stop" hidden>Stop after this turn</button><button type="button" id="stop-now" hidden>Stop now</button><button type="button" id="resume" hidden>Resume queue</button></div></div><p id="status" aria-live="polite"></p></div>
+      <p id="error" role="alert"></p>
+      <div class="thread"><div class="history-navigation"><button id="earlier" hidden>Earlier messages</button><button id="latest" hidden>Latest messages</button></div>
+        <div id="empty" hidden><strong>What would you like to work on?</strong><p>Give your agent a task, ask a question, or pick up where you left off.</p></div>
+        <div id="history" role="log" aria-label="Conversation"></div><div id="preview"></div>
+      </div>
+      <div class="attention"><div id="approvals"></div><div id="queue"></div></div>
+      <form id="compose"><div class="composer"><label for="message" class="sr-only">Message</label><textarea id="message" required maxlength="100000" placeholder="Message your agent…" rows="2"></textarea>
+        <div class="compose-actions"><label id="interrupt-label" hidden><input type="checkbox" id="interrupt"> Interrupt and redirect</label><button id="send" type="submit">Send</button></div></div>
+        <div class="compose-footnote"><span id="send-hint">Messages run in order.</span><span class="keyboard-hint">Ctrl / ⌘ + Enter to send</span></div>
+      </form>
+    </section><dialog id="detail" aria-label="Full output"><button id="close-detail">Close</button><pre id="detail-text"></pre></dialog>`;
     this.generation = 0; this.historyGeneration = 0;
     this.$ = id => this.shadowRoot.getElementById(id);
     this.$('compose').onsubmit = e => { e.preventDefault(); this.send(); };
+    this.$('message').onkeydown = e => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); this.send(); }
+    };
+    this.$('message').oninput = () => this.resizeComposer();
     this.$('resume').onclick = () => this.lifecycle('resume');
     this.$('stop').onclick = () => this.lifecycle('stop', 'after_turn');
     this.$('stop-now').onclick = () => this.lifecycle('stop', 'now');
@@ -68,11 +123,13 @@ export class ArkeChat extends HTMLElement {
     if (this.pending) { this.$('message').value = this.pending.text; this.$('send').textContent = 'Retry same message'; }
     else this.$('send').textContent = 'Send';
     if (draft) { this.$('message').value = draft.text; this.$('interrupt').checked = draft.interrupt; }
+    this.resizeComposer(); this.$('empty').hidden = true; this.$('history').hidden = false; this.$('interrupt-label').hidden = true;
     this.controller = new AbortController();
     if (id) this.follow(this.controller);
   }
 
   disconnectedCallback() { this.disconnect(); }
+  resizeComposer() { const input = this.$('message'); input.style.height = '68px'; input.style.height = Math.min(180, Math.max(68, input.scrollHeight)) + 'px'; }
   disconnect() { this.generation++; if (this.controller) this.controller.abort(); }
   path(suffix = '') { return '/api/conversations/' + encodeURIComponent(this.id) + suffix; }
 
@@ -116,13 +173,17 @@ export class ArkeChat extends HTMLElement {
   renderControls() {
     const s = this.snapshot;
     this.$('send').disabled = this.sending || !s || (!!s.archived && !this.pending);
-    this.$('send').textContent = this.pending ? (s?.archived ? 'Check delivery' : 'Retry same message') : 'Send';
+    this.$('send').textContent = this.pending ? (s?.archived ? 'Check delivery' : 'Retry same message') : s?.paused || s?.held ? 'Queue message' : 'Send';
     this.$('message').disabled = !!s?.archived;
     this.$('interrupt').disabled = !s?.active || !!s.paused || !!s.stopping || !!s.retiring || !!s.interrupting || !!s.archived;
+    this.$('interrupt-label').hidden = this.$('interrupt').disabled;
+    this.$('send-hint').textContent = s?.archived ? 'Archived. Restore this conversation to send messages.' :
+      s?.paused || s?.held ? 'Messages will wait here until the queue is resumed.' :
+      s?.active ? 'Your message will run after the current turn.' : 'Messages run in order.';
     if (this.$('interrupt').disabled) this.$('interrupt').checked = false;
     for (const [id, action] of [['stop', 'stop'], ['stop-now', 'stop_now'], ['resume', 'resume']]) {
       const control = s?.controls?.[action];
-      this.$(id).hidden = !this.owner || (id === 'resume' ? !(s?.paused || s?.held) : !!s?.archived);
+      this.$(id).hidden = !this.owner || !!s?.archived || (id === 'resume' ? !(s?.paused || s?.held) : (!!s?.paused && !s?.active) || (id === 'stop' && !s?.active));
       this.$(id).disabled = this.controlling || !control?.allowed;
       this.$(id).title = control?.reason || '';
     }
@@ -151,6 +212,7 @@ export class ArkeChat extends HTMLElement {
       if (generation !== this.generation) return;
       this.pending = null;
       if (this.$('message').value === pending.text) { this.$('message').value = ''; this.$('interrupt').checked = false; }
+      this.resizeComposer();
       this.$('send').textContent = 'Send'; this.$('error').textContent = this.snapshot?.error || '';
     } catch (error) {
       if (generation !== this.generation) return;
@@ -203,14 +265,17 @@ export class ArkeChat extends HTMLElement {
     const previous = this.snapshot;
     this.snapshot = { ...snapshot, history: this.snapshot?.history || [] };
     this.$('name').textContent = snapshot.name;
-    this.$('cwd').textContent = `${snapshot.harness} · ${snapshot.cwd} · shared files`;
+    this.$('cwd').textContent = `${snapshot.harness} · ${snapshot.cwd}`;
+    this.$('cwd').title = `Workspace: ${snapshot.cwd}. Agents in this workspace share files.`;
     this.$('status').textContent = snapshot.archived ? 'Archived · history is read-only' :
       snapshot.stopping ? 'Cleaning up execution; queue paused' :
       snapshot.state === 'interrupting' ? 'Interrupting current turn; queue paused' :
       snapshot.retiring ? 'Finishing current turn; queue paused' :
-      snapshot.state + (snapshot.paused ? ' · queued messages are paused' : '');
+      snapshot.paused ? 'Paused · resume when you’re ready' :
+      snapshot.state === 'idle' ? 'Ready for your next message' : snapshot.state === 'running' ? 'Working on your request' : snapshot.state;
     if (snapshot.synchronizing) this.$('status').textContent += ' · bus synchronization pending';
     if (snapshot.approvals.length && !snapshot.stopping && snapshot.state !== 'interrupting') this.$('status').textContent += ' · awaiting approval';
+    this.$('status').dataset.state = snapshot.approvals.length ? 'approval' : snapshot.paused ? 'paused' : snapshot.state;
     if (snapshot.error) this.$('error').textContent = snapshot.error;
     else if (previous?.error && this.$('error').textContent === previous.error) this.$('error').textContent = '';
     this.renderControls();
@@ -222,10 +287,13 @@ export class ArkeChat extends HTMLElement {
       this.updateHistory(snapshot);
       this.snapshot.history = [...this.tail.values()].sort((a,b) => a.seq - b.seq);
     }
+    this.$('empty').hidden = !!this.history.size || !!snapshot.preview || !!snapshot.active;
+    this.$('history').hidden = !this.history.size && !snapshot.active;
     this.$('queue').replaceChildren();
     for (const item of snapshot.queue) {
       const box = element('div', undefined, this.$('queue')); box.className = 'pending';
-      element('b', item.status + (item.origin === 'bus' || item.origin?.startsWith('agent:') ? ' · ' + originLabel(item.origin) : ''), box);
+      const label = { queued: 'Queued message', held: 'Waiting message', uncertain: 'Delivery uncertain' }[item.status] || item.status;
+      element('b', label + (item.origin === 'bus' || item.origin?.startsWith('agent:') ? ' · ' + originLabel(item.origin) : ''), box);
       element('p', item.text, box);
       if (this.owner && ['queued', 'held'].includes(item.status)) {
         element('button', 'Discard', box).onclick = () => this.action('/requests/' + encodeURIComponent(item.id) + '/discard', {});
@@ -300,13 +368,13 @@ export class ArkeChat extends HTMLElement {
       let row = this.rows.get(item.seq);
       if (!row) {
         row = element('article'); row.dataset.kind = item.kind; this.rows.set(item.seq, row);
-        element('small', item.kind === 'user' ? originLabel(item.data.origin) : item.kind === 'message' ? 'Agent' : item.data.status || item.kind, row);
+        element('small', item.kind === 'user' ? originLabel(item.data.origin) : item.kind === 'message' ? 'Agent' : item.kind === 'completed' && item.data.status === 'completed' ? 'Turn completed' : item.data.status || item.kind, row);
         if (item.deferred) {
           element('button', 'Load full output', row).onclick = () => this.detail(item);
         } else if (item.kind === 'tool') {
           const details = element('details', undefined, row); element('summary', 'Tool activity', details);
           element('pre', JSON.stringify(item.data.details, null, 2), details);
-        } else element('p', item.data.text || errorText(item.data.error) || item.data.status || '', row);
+        } else if (item.kind !== 'completed' || item.data.error || item.data.text) element('p', item.data.text || errorText(item.data.error) || item.data.status || '', row);
       }
       const next = previous ? previous.nextSibling : container.firstChild;
       if (row !== next) container.insertBefore(row, next);
@@ -350,7 +418,14 @@ export class ArkeChat extends HTMLElement {
       element('button', 'Answer', form);
       form.onsubmit = e => { e.preventDefault(); this.action('/approvals/' + approval.id, { answers: Object.fromEntries(fields.map(([id,input]) => [id,input.value])) }); };
     } else {
-      element('pre', JSON.stringify(approval.details, null, 2), box);
+      const command = approval.details.command;
+      if (typeof command === 'string') element('pre', command, box);
+      const tool = approval.details._meta?.tool_name || approval.details.tool_name || approval.details.toolName;
+      if (tool) element('p', [approval.details.serverName, tool].filter(Boolean).join(' · '), box);
+      const details = element('details', undefined, box);
+      details.open = typeof command !== 'string' && !tool;
+      element('summary', 'Request details', details);
+      element('pre', JSON.stringify(approval.details, null, 2), details);
       const actions = element('div', undefined, box); actions.className = 'actions';
       for (const [label, allow] of [['Allow once', true], ['Deny', false]]) {
         element('button', label, actions).onclick = () => this.action('/approvals/' + approval.id, { allow });

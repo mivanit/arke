@@ -8,19 +8,19 @@
   <script type="module" src="/chat/app.js"></script>
 </head>
 <body>
-  <header><h1 id="title">Agent</h1><a id="dashboard" href="/" hidden>Arke dashboard</a><button id="unlock-owner" hidden>Unlock owner controls</button><button id="lock-owner" hidden>Lock owner controls</button><button id="lock" hidden>Lock this tab</button></header>
+  <header class="app-header"><span class="brand" aria-hidden="true">a</span><button id="sidebar-toggle" aria-controls="agents" aria-expanded="false" hidden>Agents</button><div class="heading"><p class="eyebrow">Conversations</p><h1 id="title">Agent</h1></div><nav class="header-actions" aria-label="Access"><a id="dashboard" href="/" hidden>Dashboard</a><button id="unlock-owner" hidden>Unlock owner controls</button><button id="lock-owner" hidden>Lock owner controls</button><button id="lock" hidden>Lock this tab</button></nav></header>
   <main>
-    <form id="login"><h2>Open the conversation</h2><label>Access key <input id="key" type="password" autocomplete="off" required></label><button>Open</button></form>
+    <form id="login"><p class="eyebrow">Your agent, in the browser</p><h2>Welcome back.</h2><p>Enter your access key to open your conversations.</p><label>Access key <input id="key" type="password" autocomplete="off" required placeholder="Paste your access key"></label><button class="primary">Open</button></form>
     <form id="owner-login" hidden><h2>Unlock owner controls</h2><p>The owner key grants access to all conversations and controls in this service.</p><label>Owner key <input id="owner-key" type="password" autocomplete="off" required></label><button>Unlock</button> <button id="cancel-owner" type="button">Cancel</button><p id="owner-error" role="alert"></p></form>
     <p id="error" role="alert"></p>
     <section id="workspace" hidden>
-      <aside id="agents"><label>Conversation <select id="select"></select></label>
-        <button id="refresh-agents" type="button">Refresh agents</button><p id="parent" hidden></p>
-        <div id="lifecycle" hidden><label><input type="checkbox" id="show-archived"> Show archived</label><button id="archive" disabled>Archive</button><button id="restore" hidden>Restore</button></div>
-        <form id="create" hidden><h2>New agent</h2><label>Name <input name="name" maxlength="100"></label><label>Workspace and harness <select name="profile" id="profiles"></select></label>
-          <p>A fresh conversation in the selected directory. Files are shared with other agents using that directory.</p><button>Create agent</button></form>
+      <aside id="agents" aria-label="Agents"><div class="sidebar-heading"><h2>Your agents</h2><button id="refresh-agents" type="button" title="Refresh the agent list">Refresh agents</button></div><label>Conversation <select id="select"></select></label>
+        <p id="parent" hidden></p>
+        <div id="lifecycle" hidden><label class="check-label"><input type="checkbox" id="show-archived"> Show archived</label><button id="archive" disabled>Archive</button><button id="restore" hidden>Restore</button></div>
+        <form id="create" hidden><h2>Start something new</h2><label>Agent name <input name="name" maxlength="100" placeholder="e.g. Research assistant"></label><label>Profile <select name="profile" id="profiles"></select></label>
+          <p id="profile-description">A new conversation. Agents in the same workspace share files.</p><button>Create agent</button></form>
       </aside>
-      <arke-chat></arke-chat>
+      <div id="no-conversation" hidden><h2>A space to work together</h2><p>Create an agent to start your first conversation.</p></div><arke-chat></arke-chat>
     </section>
   </main>
 </body>

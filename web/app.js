@@ -4,6 +4,11 @@ const $ = id => document.getElementById(id);
 let info, selected, loading = 0, authAttempt = 0;
 let request = ArkeAuth.bind();
 const chat = document.querySelector('arke-chat');
+function closeSidebar() { document.body.removeAttribute('data-sidebar-open'); $('sidebar-toggle').setAttribute('aria-expanded', 'false'); }
+function profileDescription() {
+  const profile = info?.profiles.find(p => p.id === $('profiles').value);
+  $('profile-description').textContent = profile ? `Workspace: ${profile.cwd}. Agents in this workspace share files.` : 'A new conversation in the selected workspace.';
+}
 function controls(snapshot = chat.snapshot) {
   const owner = info?.role === 'owner';
   $('lifecycle').hidden = !owner;
@@ -26,12 +31,13 @@ function controls(snapshot = chat.snapshot) {
 }
 function select(id, reconnect = false) {
   $('select').value = id || '';
+  chat.hidden = !id;
+  $('no-conversation').hidden = !!id;
   if (id === selected && !reconnect) { controls(); return; }
   const preserveDraft = reconnect && id === selected;
   loading++; // Invalidate list/deep-link reads from the previous selection.
   selected = id;
   history.replaceState(null, '', location.pathname + (id ? '#' + encodeURIComponent(id) : ''));
-  chat.hidden = !id;
   chat.open({ id, request, owner: info?.role === 'owner', preserveDraft });
   controls();
 }
@@ -55,13 +61,15 @@ async function load(preferred, supplied, reconnect = false) {
   $('title').textContent = info.title;
   $('dashboard').hidden = !info.dashboard || info.role !== 'owner';
   $('agents').hidden = !!info.shared && info.role !== 'owner';
+  $('sidebar-toggle').hidden = $('agents').hidden;
   $('workspace').style.gridTemplateColumns = $('agents').hidden ? '1fr' : '';
   $('select').replaceChildren(...info.conversations.map(c => new Option(c.name + (c.parent_id ? ' (child)' : '') + (c.archived ? ' (archived)' : ''), c.id)));
   const sharedProfile = info.conversations.find(c => c.id === info.shared)?.profile;
   const profiles = info.profiles.filter(p => p.id !== sharedProfile);
   const previousProfile = $('profiles').value;
-  $('profiles').replaceChildren(...profiles.map(p => new Option(`${p.harness} · ${p.cwd}`, p.id)));
+  $('profiles').replaceChildren(...profiles.map(p => new Option(`${p.id} · ${p.harness}`, p.id)));
   if (profiles.some(p => p.id === previousProfile)) $('profiles').value = previousProfile;
+  profileDescription();
   $('create').hidden = info.role !== 'owner' || !profiles.length;
   $('login').hidden = true; $('workspace').hidden = false; $('lock').hidden = false; $('error').textContent = '';
   select(info.conversations.some(c => c.id === candidate) ? candidate : info.shared || info.conversations[0]?.id, reconnect);
@@ -76,7 +84,9 @@ function clearView() {
   loading++; selected = undefined; info = undefined;
   chat.open({ id: null, request }); chat.hidden = true;
   $('workspace').hidden = true; $('login').hidden = false; $('lock').hidden = true;
+  $('sidebar-toggle').hidden = true; closeSidebar();
   $('dashboard').hidden = true; $('select').replaceChildren(); $('profiles').replaceChildren();
+  $('profile-description').textContent = ''; $('create').reset();
   $('show-archived').checked = false; $('key').value = ''; $('error').textContent = '';
   $('login').querySelector('button').disabled = false;
   history.replaceState(null, '', location.pathname); controls();
@@ -137,19 +147,32 @@ $('lock-owner').onclick = () => {
   else {
     info = { ...info, role: 'chat', profiles: [], conversations: info.conversations.filter(c => c.id === shared) };
     $('agents').hidden = true; $('dashboard').hidden = true; $('create').hidden = true;
+    $('sidebar-toggle').hidden = true; closeSidebar();
     $('select').replaceChildren(); $('profiles').replaceChildren();
+    $('profile-description').textContent = ''; $('create').reset();
     select(shared, true); controls();
   }
   load(shared).catch(showError);
 };
 $('lock').onclick = () => { cancelOwner(); ArkeAuth.clear(); request = ArkeAuth.bind(); clearView(); };
-$('select').onchange = () => select($('select').value);
+$('select').onchange = () => { select($('select').value); closeSidebar(); };
+$('profiles').onchange = profileDescription;
+$('sidebar-toggle').onclick = () => {
+  const open = document.body.toggleAttribute('data-sidebar-open');
+  $('sidebar-toggle').setAttribute('aria-expanded', String(open));
+};
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && document.body.hasAttribute('data-sidebar-open')) { closeSidebar(); $('sidebar-toggle').focus(); }
+});
+document.addEventListener('pointerdown', e => {
+  if (!e.composedPath().includes($('agents')) && !e.composedPath().includes($('sidebar-toggle'))) closeSidebar();
+});
 $('create').onsubmit = async e => {
   e.preventDefault(); const form = new FormData(e.target), button = e.target.querySelector('button'); button.disabled = true;
   const generation = loading, creating = request;
   try {
     const result = await creating('/api/conversations', { method: 'POST', body: JSON.stringify(Object.fromEntries(form)) });
-    if (generation === loading) await load(result.id);
+    if (generation === loading) { await load(result.id); e.target.reset(); profileDescription(); closeSidebar(); }
   } catch (error) { if (generation === loading) showError(error); }
   finally { button.disabled = false; }
 };

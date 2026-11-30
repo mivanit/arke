@@ -263,6 +263,7 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     const state = (id, archived) => ({ id, name: id, harness: 'codex', cwd: '/shared', state: 'paused', active: null, paused: true, archived, error: '', preview: '', queue: [], approvals: [], history: [], control_token: id + ':1',
       controls: { archive: { allowed: !archived }, restore: { allowed: archived }, resume: { allowed: !archived }, stop: { allowed: !archived }, stop_now: { allowed: !archived } } });
     const conversations = { one: state('one', false), archived: state('archived', true) };
+    const shellMessages = [];
     let holdDeepLink, deepLinkEntered;
     await shell.route('http://shell.test/**', async route => {
       const url = new URL(route.request().url()), parts = url.pathname.split('/');
@@ -271,6 +272,10 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
       else if (url.pathname.startsWith('/api/conversations/')) {
         const row = conversations[parts[3]];
         if (parts[4] === 'events') return route.fulfill({ contentType: 'text/event-stream', body: 'event: snapshot\ndata: ' + JSON.stringify(row) + '\n\n' });
+        if (parts[4] === 'messages' && route.request().method() === 'POST') {
+          shellMessages.push(route.request().postDataJSON());
+          return route.fulfill({ contentType: 'application/json', body: '{}' });
+        }
         if (route.request().method() === 'POST') {
           conversations[row.id] = { ...state(row.id, parts[4] === 'archive'), control_token: row.id + ':2' };
           value = { conversation: conversations[row.id], synchronizing: false };
@@ -326,6 +331,37 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     await shell.waitForTimeout(100); // let the fulfilled read and its DOM work settle
     assert.equal(await shell.locator('#select').inputValue(), 'one');
     assert.equal(await shell.locator('arke-chat #message').inputValue(), 'draft in the new selection');
+    // Mobile navigation must preserve the draft and keep the composer reachable.
+    await shell.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await shell.locator('#agents').isVisible(), false);
+    assert.equal(await shell.locator('#lock-owner').isVisible(), true);
+    await shell.locator('#sidebar-toggle').click();
+    assert.equal(await shell.locator('#agents').isVisible(), true);
+    await shell.keyboard.press('Escape');
+    assert.equal(await shell.locator('#agents').isVisible(), false);
+    assert.equal(await shell.locator('#sidebar-toggle').getAttribute('aria-expanded'), 'false');
+    assert.equal(await shell.locator('arke-chat #message').inputValue(), 'draft in the new selection');
+    const layout = await shell.evaluate(() => ({
+      fits: document.documentElement.scrollWidth <= innerWidth,
+      composerVisible: document.querySelector('arke-chat').shadowRoot.querySelector('#compose').getBoundingClientRect().bottom <= innerHeight,
+    }));
+    assert.ok(layout.fits && layout.composerVisible, 'mobile conversation fits the viewport');
+    const composer = shell.locator('arke-chat #message');
+    await composer.fill('a multiline draft');
+    await composer.press('End'); await composer.press('Enter');
+    assert.equal(shellMessages.length, 0, 'Enter adds a line without sending');
+    await composer.dispatchEvent('keydown', { key: 'Enter', ctrlKey: true, isComposing: true });
+    assert.equal(shellMessages.length, 0, 'IME composition must not send');
+    await composer.press('Control+Enter');
+    await shell.waitForFunction(() => !document.querySelector('arke-chat').pending && !document.querySelector('arke-chat').sending);
+    assert.equal(shellMessages.length, 1);
+    assert.equal(shellMessages[0].text, 'a multiline draft\n');
+    assert.equal(await composer.inputValue(), '');
+    delete conversations.one; delete conversations.archived;
+    await shell.evaluate(() => history.replaceState(null, '', '/chat'));
+    await shell.reload();
+    await shell.locator('#no-conversation').waitFor({ state: 'visible' });
+    assert.equal(await shell.locator('arke-chat').isVisible(), false);
     await shell.close();
 
     // Elevation uses the real shared auth helper and shell. A bus credential
