@@ -134,6 +134,8 @@ class Notifier:
                     text = f"{slot.count} new messages. Latest: {slot.title}\n\n{text}"
                 priority, tag = slot.priority, slot.tag
                 slot.count, slot.priority = 0, 1
+                # Message ordering is scoped to the pending batch, not past deliveries.
+                slot.latest_id = -1
                 slot.due = now + slot.interval
                 self.next_send = now + SEND_GAP
             try:

@@ -196,6 +196,34 @@ def test_concurrent_bus_sends_keep_the_newest_preview(delivery: Delivery) -> Non
     assert delivery.calls[-1].get_header("Title").startswith("2 messages")
 
 
+@pytest.mark.parametrize("older_ids", [(2,), (1, 2), (2, 1)])
+def test_late_messages_start_a_fresh_preview_batch(
+    delivery: Delivery, older_ids: tuple[int, ...]
+) -> None:
+    delivery.notifier.publish(
+        message("human", text="already notified") | {"id": 3},
+        "http://ntfy.test/base/",
+    )
+    delivery.wait(1)
+    for number in older_ids:
+        delivery.notifier.publish(
+            message("human", text=f"late message {number}")
+            | {"id": number, "from": f"robot-{number}", "mode": "board"},
+            "http://ntfy.test/base/",
+        )
+    delivery.advance(60)
+    delivery.wait(2)
+    last = delivery.calls[-1]
+    assert last.data.decode().endswith("late message 2")
+    assert "already notified" not in last.data.decode()
+    assert last.get_header("Tags") == "board"
+    if len(older_ids) == 1:
+        assert last.get_header("Title") == "robot-2 -> human"
+    else:
+        assert last.get_header("Title").startswith("2 messages")
+        assert "Latest: robot-2 -> human" in last.data.decode()
+
+
 def test_failure_has_no_retry_backlog(
     delivery: Delivery, capsys: pytest.CaptureFixture[str]
 ) -> None:
