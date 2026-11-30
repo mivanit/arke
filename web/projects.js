@@ -17,6 +17,7 @@ class ArkeProjects extends HTMLElement {
       </style>
       <section><header><h2>Project chats</h2><label>Room <select id="room"></select></label></header>
         <small>Messages stay in the project. Agents receive posts only if they join and subscribe.</small>
+        <small id="notification-topic" hidden></small>
         <button id="earlier" hidden>Earlier messages</button><button id="latest" hidden>Back to latest</button><div id="feed" role="log" aria-live="polite"></div>
         <p id="error" role="alert"></p><form><textarea id="text" aria-label="Message" placeholder="Message the room" required maxlength="100000"></textarea><button id="send">Send</button></form>
       </section>`;
@@ -44,13 +45,14 @@ class ArkeProjects extends HTMLElement {
     this.messages = new Map(); this.pending = null; this.project = null; this.browsing = false; this.sending = false; this.cursor = null;
     this.$('latest').hidden = true; this.$('earlier').hidden = true;
     this.$('feed').replaceChildren(); this.$('text').value = ''; this.$('error').textContent = ''; this.$('room').replaceChildren();
+    this.$('notification-topic').textContent = ''; this.$('notification-topic').hidden = true;
     this.$('send').textContent = 'Send'; this.controls();
     if (!enabled) return;
     const generation = this.generation;
     try {
       const result = await request('/api/projects');
       if (generation !== this.generation) return;
-      this.canSend = result.can_send;
+      this.canSend = result.can_send; this.projects = result.projects;
       this.$('room').replaceChildren(...result.projects.map(p => new Option(p.path, p.path)));
       if (result.projects.some(p => p.path === '/humans')) this.$('room').value = '/humans';
       this.switchRoom();
@@ -59,6 +61,9 @@ class ArkeProjects extends HTMLElement {
   storageKey() { return 'arke.project.pending.' + (this.user?.id || 'legacy') + '.' + this.project; }
   switchRoom() {
     this.generation++; this.invalidateHistory(); this.project = this.$('room').value;
+    const topic = this.projects?.find(p => p.path === this.project)?.ntfy_topic;
+    this.$('notification-topic').textContent = topic ? 'ntfy topic: ' + topic : '';
+    this.$('notification-topic').hidden = !topic;
     this.messages = new Map(); this.cursor = null; this.browsing = false; this.sending = false;
     this.$('latest').hidden = true; this.$('feed').replaceChildren(); this.$('error').textContent = ''; this.$('earlier').hidden = true;
     try { this.pending = JSON.parse(sessionStorage.getItem(this.storageKey()) || 'null'); } catch { this.pending = null; }

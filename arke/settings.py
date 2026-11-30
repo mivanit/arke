@@ -19,6 +19,7 @@ SCHEMA: dict[str, dict[str, type[Any] | tuple[type[Any], ...]]] = {
         "log_file": str,
         "assets_dir": str,
         "ntfy_url": str,
+        "ntfy_interval": (int, float),
         "horatio_url": str,
         "stale_seconds": (int, float),
         "process_interval": (int, float),
@@ -124,7 +125,7 @@ def load(filename: Path | None = None) -> dict[str, Any]:
                 )
             if key == "port" and not 1 <= value <= 65535:
                 raise ValueError(f"{filename}: server.port must be between 1 and 65535")
-            if key in ("stale_seconds", "process_interval") and (
+            if key in ("stale_seconds", "process_interval", "ntfy_interval") and (
                 not math.isfinite(value) or value <= 0
             ):
                 raise ValueError(

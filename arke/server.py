@@ -71,9 +71,10 @@ if __package__:
 else:
     import roster
 if __package__:
-    from . import assets, settings
+    from . import assets, notifications, settings
 else:
     import assets
+    import notifications
     import settings
 if __package__:
     from .client import printable
@@ -398,6 +399,7 @@ class Bus:
     def __init__(self, state_file: Path, config: BusConfig | None = None) -> None:
         self._config = config
         self.closing = threading.Event()
+        self.notifications = notifications.Notifier()
         self.state_file: Path = state_file.with_suffix(".sqlite3")
         self.store: Store = Store(self.state_file)
         self.cond: threading.Condition = (
@@ -451,6 +453,7 @@ class Bus:
     def begin_shutdown(self) -> None:
         """Wake long polls without waiting for a busy operation's bus lock."""
         self.closing.set()
+        self.notifications.close()
         if self.cond.acquire(blocking=False):
             try:
                 self.cond.notify_all()
@@ -1756,7 +1759,9 @@ class Bus:
                     )  # idle agents are woken by wake_pass
             self.record("message", **m)
             self.save()
-        ntfy(m, self.config.ntfy_url)
+        self.notifications.publish(
+            m, self.config.ntfy_url, float(self.config.values.get("ntfy_interval", 60))
+        )
         return {
             **r,
             "id": m["id"],
@@ -2921,6 +2926,9 @@ class Bus:
                         for a in agents
                     ),
                     "color": self.colors.get(p),
+                    "ntfy_topic": notifications.project_topic(p)
+                    if self.config.ntfy_url
+                    else None,
                 }
                 for p in sorted(paths)
             ]
@@ -3473,38 +3481,6 @@ def wake_failed(
 
 
 CODEX_DOWN_S: float = 60.0  # a daemon that doesn't answer (restarting, updating) is retried this long before failed
-
-
-def ntfy(m: Message, url: str | None = None) -> None:
-    """Push to the self-hosted ntfy: messages to you loudly, broadcasts normally, everything else silently."""
-    url = NTFY_URL if url is None else url
-    if not url:
-        return
-    kinds: set[str] = {t["kind"] for t in m["to"]}
-    topic: str = "arke-human" if "human" in kinds else "arke"
-    priority: str = (
-        "high" if "human" in kinds else "default" if "broadcast" in kinds else "min"
-    )
-    to: str = ", ".join(t["name"] for t in m["to"])
-
-    def post() -> None:
-        # in the thread: the message is already committed, so a bad ntfy_url only gets printed
-        try:
-            req: urllib.request.Request = urllib.request.Request(
-                f"{url}/{topic}",
-                data=m["text"].encode(),
-                method="POST",
-                headers={
-                    "Title": f"{m['from']} -> {to}",
-                    "Priority": priority,
-                    "Tags": m["mode"],
-                },
-            )
-            urllib.request.urlopen(req, timeout=5).close()
-        except (OSError, ValueError) as e:
-            print(f"NTFY FAILED: {e}", flush=True)
-
-    threading.Thread(target=post, daemon=True).start()
 
 
 # the pages and their scripts (/vendor/: from ASSETS, the rest from WEB)
@@ -4062,6 +4038,7 @@ def main() -> None:
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
+        Handler.bus.begin_shutdown()
         log("stop")
         print("arke stopped", flush=True)
 

@@ -23,7 +23,7 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
         const row = { ...base, controls: Object.fromEntries(['stop', 'stop_now', 'resume', 'archive', 'restore'].map(a => [a, { allowed: operator, reason: operator ? '' : 'Permission required' }])), abilities: { send: true, interrupt: operator, approve: operator, queue: operator } };
         if (url.pathname === '/api/conversations') return route.fulfill({ json: { conversations: [row], role: 'user', user: { id: user, name: user }, permissions: { 'arke.chat.send': true, 'arke.project.send': true, 'arke.agent.archive': operator }, shared: null, title: 'Team', dashboard: false, projects: true, profiles: [] } });
         if (url.pathname.endsWith('/events')) return route.fulfill({ contentType: 'text/event-stream', body: 'event: snapshot\ndata: ' + JSON.stringify(row) + '\n\n' });
-        if (url.pathname === '/api/projects') return route.fulfill({ json: { can_send: true, projects: [{ path: '/humans', members: 0, subscribed: 0 }] } });
+        if (url.pathname === '/api/projects') return route.fulfill({ json: { can_send: true, projects: [{ path: '/humans', members: 0, subscribed: 0, ntfy_topic: 'arke-project-humans' }] } });
         if (url.pathname === '/api/project-messages' && req.method() === 'GET') return route.fulfill({ json: { can_send: true, cursor: 1, has_more: false, has_earlier: false, messages: [{ id: 1, ts: 1700000000, from: 'human', author: { id: 'carol', name: '<Carol>' }, text: '<img src=x onerror=alert(1)>' }] } });
         if (url.pathname === '/api/project-messages' && req.method() === 'POST') {
           posts.push(req.postDataJSON());
@@ -62,6 +62,7 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     assert.ok(isolation);
     await page.locator('#project-toggle').click();
     await page.locator('arke-projects #feed article').waitFor();
+    assert.equal(await page.locator('arke-projects #notification-topic').textContent(), 'ntfy topic: arke-project-humans');
     assert.ok((await page.locator('arke-projects #feed').textContent()).includes('<Carol>'));
     assert.equal(await page.locator('arke-projects').locator('img,script').count(), 0);
     await page.locator('arke-projects #text').fill('Room message'); await page.locator('arke-projects #send').click();
