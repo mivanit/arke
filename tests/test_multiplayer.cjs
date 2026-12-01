@@ -123,6 +123,58 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     });
     assert.deepEqual(roomChecks, { contiguous: true, stable: true, preserved: true, lightweight: true, enabled: true, switched: true, latest: true, isolated: true });
 
+    // An accepted request with a lost response stays uncertain after a rejected retry.
+    // Reopening the component also exercises receipts recovered from session storage.
+    const retryChecks = await page.evaluate(async () => {
+      const results = [];
+      for (const tag of ['arke-chat', 'arke-projects']) {
+        for (const status of [400, 401, 403, 409, 429]) {
+          const component = document.createElement(tag); document.body.append(component);
+          const chat = tag === 'arke-chat', sent = [], accepted = new Set();
+          const id = 'retry-' + tag + '-' + status;
+          component.follow = () => {}; component.pollSoon = () => {};
+          const request = async (path, options) => {
+            if (!options?.body) return { can_send: true, projects: [{ path: '/' + id }] };
+            const message = JSON.parse(options.body); sent.push(message);
+            if (sent.length === 2) throw Object.assign(new Error('rejected retry'), { status });
+            accepted.add(message.request_id);
+            if (sent.length === 1) throw new TypeError('accepted, response lost');
+            return {};
+          };
+          const open = async () => {
+            if (chat) {
+              await component.open({ id, request, viewer: { id: 'retry-user' } });
+              component.render({ id, name: 'Agent', state: 'idle', active: null, paused: false, archived: false, queue: [], history: [], approvals: [], abilities: { send: true }, controls: {} });
+            } else {
+              await component.open({ request, enabled: false });
+              await component.open({ request, enabled: true, user: { id: 'retry-user' }, canSend: true });
+            }
+          };
+          await open();
+          component.$(chat ? 'message' : 'text').value = 'Do this once';
+          await component.send();
+          const key = chat ? component.pendingKey(id) : component.storageKey();
+          const original = sessionStorage.getItem(key);
+          await open(); await component.send();
+          const retained = sessionStorage.getItem(key) === original;
+          await open(); await component.send();
+          results.push({ tag, status, retained, attempts: sent.length,
+            samePayload: sent.every(message => JSON.stringify(message) === JSON.stringify(sent[0])),
+            accepted: accepted.size, cleared: !component.pending && sessionStorage.getItem(key) === null });
+          // A rejection of the first attempt is definite and must allow editing/resending.
+          component.request = async () => { throw Object.assign(new Error('invalid message'), { status: 400 }); };
+          component.$(chat ? 'message' : 'text').value = 'Invalid message';
+          await component.send();
+          results.at(-1).definiteRejectionCleared = !component.pending && sessionStorage.getItem(key) === null;
+          component.remove();
+        }
+      }
+      return results;
+    });
+    for (const { tag, status, ...result } of retryChecks) {
+      assert.deepEqual(result, { retained: true, attempts: 3, samePayload: true, accepted: 1, cleared: true, definiteRejectionCleared: true }, tag + ': ' + status);
+    }
+
     const eventChecks = await page.evaluate(async () => {
       const chat = document.createElement('arke-chat'); document.body.append(chat);
       let stream, revoked = false;

@@ -202,6 +202,7 @@ export class ArkeChat extends HTMLElement {
 
   async send() {
     if (this.$('send').disabled) return;
+    const retrying = !!this.pending;
     if (!this.pending) {
       const text = this.$('message').value;
       if (!text.trim()) return;
@@ -220,7 +221,8 @@ export class ArkeChat extends HTMLElement {
       this.$('send').textContent = 'Send'; this.$('error').textContent = this.snapshot?.error || '';
     } catch (error) {
       if (generation !== this.generation) return;
-      if (error.status && error.status < 500) {
+      // Rejecting a retry says nothing about whether an earlier attempt committed.
+      if (!retrying && error.status && error.status < 500) {
         this.pending = null;
         this.clearStoredPending(pendingKey, pending);
         this.$('send').textContent = 'Send';

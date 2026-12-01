@@ -154,6 +154,7 @@ class ArkeProjects extends HTMLElement {
   }
   async send() {
     if (this.$('send').disabled) return;
+    const retrying = !!this.pending;
     if (!this.pending) {
       const text = this.$('text').value;
       if (!text.trim()) return;
@@ -171,7 +172,8 @@ class ArkeProjects extends HTMLElement {
       if (this.browsing) this.latest(); else this.pollSoon();
     } catch (error) {
       if (generation !== this.generation) return;
-      if (error.status && error.status < 500) {
+      // Rejecting a retry says nothing about whether an earlier attempt committed.
+      if (!retrying && error.status && error.status < 500) {
         this.pending = null; try { sessionStorage.removeItem(key); } catch { /* memory only */ }
       }
       this.$('send').textContent = this.pending ? 'Retry same message' : 'Send';

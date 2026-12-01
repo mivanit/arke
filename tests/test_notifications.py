@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import re
 import threading
 from collections.abc import Generator
@@ -41,15 +42,16 @@ class Delivery:
         self.notifier = notifications.Notifier(lambda: self.now)
         self.calls: list[Any] = []
         self.called = threading.Condition()
-        self.fail = False
+        self.fail: Exception | None = None
 
         def post(request: Any, timeout: int) -> Any:
             assert timeout == 5
             with self.called:
+                failure = self.fail
                 self.calls.append(request)
                 self.called.notify_all()
-            if self.fail:
-                raise OSError("endpoint unavailable")
+            if failure is not None:
+                raise failure
             return Mock()
 
         monkeypatch.setattr(notifications.urllib.request, "urlopen", post)
@@ -227,7 +229,7 @@ def test_late_messages_start_a_fresh_preview_batch(
 def test_failure_has_no_retry_backlog(
     delivery: Delivery, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    delivery.fail = True
+    delivery.fail = OSError("endpoint unavailable")
     delivery.publish("human")
     delivery.wait(1)
     delivery.advance(1000)
@@ -235,6 +237,32 @@ def test_failure_has_no_retry_backlog(
     assert delivery.notifier.worker is not None
     delivery.notifier.worker.join(timeout=3)
     assert len(delivery.calls) == 1
+    assert "NTFY FAILED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        http.client.BadStatusLine("not an HTTP response"),
+        http.client.LineTooLong("status line"),
+        http.client.RemoteDisconnected("connection closed"),
+    ],
+)
+def test_protocol_failure_does_not_stop_later_notifications(
+    delivery: Delivery, failure: Exception, capsys: pytest.CaptureFixture[str]
+) -> None:
+    delivery.fail = failure
+    delivery.publish("human", text="failed")
+    delivery.wait(1)
+    delivery.fail = None
+    delivery.publish("human", text="after recovery")
+    # Recovery still obeys the per-topic interval and never retries the failed batch.
+    assert len(delivery.calls) == 1
+    delivery.advance(60)
+    delivery.wait(2)
+    assert delivery.calls[-1].data == b"after recovery"
+    assert delivery.notifier.worker is not None
+    assert delivery.notifier.worker.is_alive()
     assert "NTFY FAILED" in capsys.readouterr().out
 
 

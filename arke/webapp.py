@@ -808,7 +808,8 @@ def server_config(config: WebConfig, app: FastAPI | None = None) -> Config:
         host=config.host,
         port=config.port,
         workers=1,
-        proxy_headers=False,
+        proxy_headers=bool(config.trusted_proxies),
+        forwarded_allow_ips=list(config.trusted_proxies),
         timeout_graceful_shutdown=HTTP_DRAIN_TIMEOUT,
     )
 

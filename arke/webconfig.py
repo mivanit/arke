@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import secrets
 import stat
@@ -25,6 +26,7 @@ class WebConfig:
     host: str = "127.0.0.1"
     port: int = 7780
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1", "[::1]")
+    trusted_proxies: tuple[str, ...] = ()
     shared_profile: str | None = None
     dashboard: bool = False
     # Each chat credential sees only the single shared conversation. Dashboard access is owner-only.
@@ -36,6 +38,24 @@ class WebConfig:
     protected_paths: tuple[Path, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
     delegation: dict[str, Delegation] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trusted_proxies, tuple):
+            raise ValueError(  # noqa: TRY004 — configuration input
+                "trusted_proxies must be a tuple of IP addresses or networks"
+            )
+        for proxy in self.trusted_proxies:
+            try:
+                if not isinstance(proxy, str):
+                    raise ValueError  # noqa: TRY004 — configuration input
+                network = ipaddress.ip_network(proxy)
+                if network.prefixlen == 0:
+                    raise ValueError
+            except ValueError as error:
+                raise ValueError(
+                    "trusted_proxies must contain explicit IP addresses or networks, "
+                    "not wildcard or all-address networks"
+                ) from error
 
 
 def private_key(path: Path) -> str:
@@ -154,6 +174,11 @@ def load(path: Path) -> WebConfig:
         raise ValueError(
             "list explicit allowed_hosts; wildcard hosts are not supported"
         )
+    proxies = web.get("trusted_proxies", [])
+    if not isinstance(proxies, list):
+        raise ValueError(  # noqa: TRY004 — configuration input
+            "trusted_proxies must be an array of IP addresses or networks"
+        )
     port = int(web.get("port", 7780))
     if not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
@@ -168,6 +193,7 @@ def load(path: Path) -> WebConfig:
         host=web.get("host", "127.0.0.1"),
         port=port,
         allowed_hosts=allowed,
+        trusted_proxies=tuple(proxies),
         shared_profile=shared,
         dashboard=bool(web.get("dashboard", False)),
         title=web.get("title", "Agent"),

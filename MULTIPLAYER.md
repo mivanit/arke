@@ -27,6 +27,20 @@ stored in `access.sqlite3`. There is no web registration or public account-manag
 Use TLS at your reverse proxy when exposing the service across a network, and configure
 explicit `allowed_hosts`. Do not put tokens in URLs.
 
+For a reverse proxy on the same machine, add these settings to `[web]`:
+
+```toml
+allowed_hosts = ["arke.example.com"] # Your public hostname
+trusted_proxies = ["127.0.0.1", "::1"] # Only the proxy's upstream source addresses
+```
+
+The proxy must preserve the public `Host` header (including any nondefault port) and
+overwrite `X-Forwarded-Proto` with the external scheme, `https`. Keep Arke's listener
+on loopback when the proxy is local. For a remote proxy, configure its specific source
+IP or network and restrict access to the upstream listener. Forwarded headers are
+ignored by default and from clients outside `trusted_proxies`; wildcard trust is not
+supported. No custom server entrypoint is needed.
+
 An operator can create the first conversation from a published profile. Native execution
 starts with its first message. People send messages into one serial queue; each accepted
 direct-chat message becomes one turn. Messages show the authenticated author's name.

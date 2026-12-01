@@ -150,8 +150,14 @@ of writes already performed.
 
 The default listener is loopback. To expose it on the LAN, change `host` and list the machine's
 actual hostname/IP in `allowed_hosts`. Host and same-origin checks apply even with a valid key.
-The app does not trust forwarded headers by default. For TLS termination, an embedding server
-must configure trusted proxy handling explicitly; do not broadly trust forwarded headers.
+The server does not trust forwarded headers by default. For TLS termination with `arke-web`,
+set `[web].trusted_proxies` to the proxy's source IP addresses or CIDR networks (for example,
+`["127.0.0.1", "::1"]` for a local proxy). The proxy must preserve the public `Host` header
+and overwrite `X-Forwarded-Proto` with the external scheme. Keep the listener on loopback
+for a local proxy. See [the multiplayer setup](MULTIPLAYER.md) for an example. Wildcard and
+all-address networks are rejected. An embedding server that serves `create_app()` directly
+must apply its own equivalent trusted-proxy policy; `server_config()` supplies this policy
+for Uvicorn.
 
 ## Let managed agents create child agents
 

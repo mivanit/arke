@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import re
 import threading
 import time
@@ -146,6 +147,6 @@ class Notifier:
                     headers={"Title": title, "Priority": str(priority), "Tags": tag},
                 )
                 urllib.request.urlopen(request, timeout=5).close()
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, http.client.HTTPException) as error:
                 # No automatic retries or accumulated failure backlog.
                 print(f"NTFY FAILED: {error}", flush=True)
