@@ -303,6 +303,9 @@ there is no deletion operation.
   resume. Resolution marks the old request handled; it does not rerun it.
 * Message request IDs are durable and reject reuse with different content. The browser retains
   an uncertain HTTP submission for an explicit retry with the same ID and original message.
+  **Stop retrying** forgets that browser retry while preserving the current draft. It does not
+  cancel work or send a replacement. Check the conversation before sending again: the original
+  request may already have been accepted or may still arrive.
 
 One process owns each conversation database, enforced by a filesystem lock. Use one ASGI
 worker. Native sessions, authentication, and the SQLite state must all persist if resume is

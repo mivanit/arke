@@ -14,16 +14,20 @@ class ArkeProjects extends HTMLElement {
         article { margin:16px 0; } article p { white-space:pre-wrap; overflow-wrap:anywhere; margin:6px 0; line-height:1.5; }
         time,small { opacity:.7; font-size:12px; } form { display:flex; align-items:end; gap:12px; } textarea { resize:vertical; flex:1; min-width:0; min-height:70px; }
         [hidden] { display:none !important; } #error { white-space:pre-wrap; }
+        #retry-recovery { display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; font-size:12px; }
+        #retry-recovery span { flex:1 1 240px; }
       </style>
       <section><header><h2>Project chats</h2><label>Room <select id="room"></select></label></header>
         <small>Messages stay in the project. Agents receive posts only if they join and subscribe.</small>
         <small id="notification-topic" hidden></small>
         <button id="earlier" hidden>Earlier messages</button><button id="latest" hidden>Back to latest</button><div id="feed" role="log" aria-live="polite"></div>
         <p id="error" role="alert"></p><form><textarea id="text" aria-label="Message" placeholder="Message the room" required maxlength="100000"></textarea><button id="send">Send</button></form>
+        <div id="retry-recovery" hidden><span>This message may already have been accepted. Stopping retries does not cancel it. Check the conversation before sending it again.</span><button id="stop-retrying" type="button">Stop retrying</button></div>
       </section>`;
     this.$('room').onchange = () => { this.switchRoom(); };
     this.$('earlier').onclick = () => this.readEarlier();
     this.$('latest').onclick = () => this.latest();
+    this.$('stop-retrying').onclick = () => this.stopRetrying();
     this.shadowRoot.querySelector('form').onsubmit = e => { e.preventDefault(); this.send(); };
   }
   $(id) { return this.shadowRoot.getElementById(id); }
@@ -36,6 +40,8 @@ class ArkeProjects extends HTMLElement {
   controls() {
     this.$('text').disabled = !this.canSend || !this.project;
     this.$('send').disabled = !this.canSend || !this.project || this.sending;
+    this.$('retry-recovery').hidden = !this.pending || !!this.sending;
+    this.$('stop-retrying').disabled = !this.pending || !!this.sending;
   }
   async open({ request, enabled, user = null, canSend = false }) {
     if (enabled && this.enabled && user?.id === this.user?.id && request === this.request) {
@@ -59,6 +65,18 @@ class ArkeProjects extends HTMLElement {
     } catch (error) { if (generation === this.generation) this.error(error); }
   }
   storageKey() { return 'arke.project.pending.' + (this.user?.id || 'legacy') + '.' + this.project; }
+  clearStoredPending(key, pending) {
+    try {
+      if (JSON.parse(sessionStorage.getItem(key) || 'null')?.request_id === pending.request_id) sessionStorage.removeItem(key);
+    } catch { /* memory only */ }
+  }
+  stopRetrying() {
+    if (!this.pending || this.sending) return;
+    // Only forget the browser's retry receipt; accepted work is unaffected.
+    this.clearStoredPending(this.storageKey(), this.pending);
+    this.pending = null; this.$('send').textContent = 'Send'; this.$('error').textContent = '';
+    this.controls();
+  }
   switchRoom() {
     this.generation++; this.invalidateHistory(); this.project = this.$('room').value;
     const topic = this.projects?.find(p => p.path === this.project)?.ntfy_topic;
@@ -165,7 +183,7 @@ class ArkeProjects extends HTMLElement {
     this.sending = true; this.controls();
     try {
       await request('/api/project-messages', { method: 'POST', body: JSON.stringify(pending) });
-      try { if (JSON.parse(sessionStorage.getItem(key) || 'null')?.request_id === pending.request_id) sessionStorage.removeItem(key); } catch { /* memory only */ }
+      this.clearStoredPending(key, pending);
       if (generation !== this.generation) return;
       this.pending = null; if (this.$('text').value === pending.text) this.$('text').value = '';
       this.$('send').textContent = 'Send'; this.$('error').textContent = '';
@@ -174,7 +192,7 @@ class ArkeProjects extends HTMLElement {
       if (generation !== this.generation) return;
       // Rejecting a retry says nothing about whether an earlier attempt committed.
       if (!retrying && error.status && error.status < 500) {
-        this.pending = null; try { sessionStorage.removeItem(key); } catch { /* memory only */ }
+        this.pending = null; this.clearStoredPending(key, pending);
       }
       this.$('send').textContent = this.pending ? 'Retry same message' : 'Send';
       if (error.status === 403) this.canSend = false;

@@ -371,15 +371,37 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     const shared = { ...state('shared', false), profile: 'shared', name: 'Shared agent', approvals: [{ id: 'ask', kind: 'permission', details: { command: 'example' } }] };
     const child = { ...state('child', false), profile: 'worker', parent_id: 'shared', history: [{ seq: 1, kind: 'message', data: { text: 'private child history' } }] };
     let loseSend = true, heldOwner, ownerEntered, heldOwnerEvents, ownerEventsEntered, chatRevoked = false;
+    const roomRequests = [];
+    let fallbackGate, roomReadGate, roomPostGate;
+    const gate = () => {
+      let release, enter;
+      const wait = new Promise(resolve => { release = resolve; });
+      const entered = new Promise(resolve => { enter = resolve; });
+      return { release, enter, wait, entered };
+    };
     await access.route('http://access.test/**', async route => {
       const url = new URL(route.request().url()), token = route.request().headers().authorization;
       if (url.pathname === '/api/conversations') {
         if (token === 'Bearer owner' && heldOwner) { ownerEntered(); await heldOwner; }
+        if (token === 'Bearer chat' && fallbackGate) {
+          const held = fallbackGate; held.enter(); await held.wait;
+          return route.fulfill({ status: 503, json: { error: 'fallback listing unavailable' } });
+        }
         if (token === 'Bearer chat' && chatRevoked) return route.fulfill({ status: 401, contentType: 'application/json', body: '{"detail":"chat key revoked"}' });
         if (!['Bearer owner', 'Bearer chat'].includes(token)) return route.fulfill({ status: 401, contentType: 'application/json', body: '{"detail":"access key required"}' });
         const owner = token === 'Bearer owner';
-        return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ role: owner ? 'owner' : 'chat', shared: 'shared', title: 'Agent', dashboard: true,
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ role: owner ? 'owner' : 'chat', shared: 'shared', title: 'Agent', dashboard: true, projects: owner,
           profiles: owner ? [{ id: 'shared', harness: 'codex', cwd: '/shared' }, { id: 'worker', harness: 'codex', cwd: '/worker' }] : [], conversations: owner ? [shared, child] : [shared] }) });
+      }
+      if (url.pathname === '/api/projects' || url.pathname === '/api/project-messages') {
+        const post = route.request().method() === 'POST';
+        roomRequests.push({ token, post });
+        if (token !== 'Bearer owner') return route.fulfill({ status: 403, json: { detail: 'owner required' } });
+        if (url.pathname === '/api/projects') return route.fulfill({ json: { can_send: true, projects: [{ path: '/private-room' }] } });
+        const held = post ? roomPostGate : roomReadGate;
+        if (held) { held.enter(); await held.wait; }
+        if (post) return held?.loseReply ? route.abort() : route.fulfill({ json: { id: 2 } });
+        return route.fulfill({ json: { can_send: true, cursor: 1, has_more: false, has_earlier: false, messages: [{ id: 1, ts: 1700000000, from: 'human', text: 'owner-only project history' }] } });
       }
       if (url.pathname === '/agents') return route.fulfill({ status: ['Bearer owner', 'Bearer bus'].includes(token) ? 200 : 401, contentType: 'application/json', body: '[]' });
       if (url.pathname.startsWith('/api/conversations/')) {
@@ -510,6 +532,59 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     assert.equal(await access.locator('arke-chat').getByRole('button', { name: 'Allow once' }).count(), 0);
     assert.doesNotMatch(await access.locator('arke-chat #history').textContent(), /private child history/);
     await access.evaluate(() => { window.restoreAccessFetch(); delete window.restoreAccessFetch; });
+
+    // Locking owner must retire the room immediately, independently of fallback reads.
+    for (const loseReply of [false, true]) {
+      await enterOwner('owner'); await access.locator('#lock-owner').waitFor(); await chatReady();
+      await access.locator('arke-chat #message').fill('keep the shared draft');
+      await access.locator('#project-toggle').click();
+      await access.locator('arke-projects #feed article').waitFor();
+      assert.match(await access.locator('arke-projects #feed').textContent(), /owner-only project history/);
+      roomPostGate = Object.assign(gate(), { loseReply });
+      await access.locator('arke-projects #text').fill('owner room message');
+      await access.locator('arke-projects #send').click();
+      await fixtureReady(roomPostGate.entered, 'owner room post');
+      const receipt = await access.evaluate(() => document.querySelector('arke-projects').pending.request_id);
+      roomReadGate = gate();
+      await access.evaluate(() => {
+        const room = document.querySelector('arke-projects'); room.invalidateHistory();
+        window.oldRoomRead = room.poll();
+      });
+      await fixtureReady(roomReadGate.entered, 'owner room poll');
+      fallbackGate = gate();
+      await access.locator('#lock-owner').click();
+      await fixtureReady(fallbackGate.entered, 'fallback listing');
+      const afterLock = roomRequests.length;
+      const lockedRoom = () => access.evaluate(() => {
+        const room = document.querySelector('arke-projects');
+        return { hidden: room.hidden, enabled: room.enabled, feed: room.$('feed').textContent,
+          draft: room.$('text').value, sendDisabled: room.$('send').disabled, toggleHidden: document.querySelector('#project-toggle').hidden };
+      });
+      const emptyRoom = { hidden: true, enabled: false, feed: '', draft: '', sendDisabled: true, toggleHidden: true };
+      assert.deepEqual(await lockedRoom(), emptyRoom);
+      assert.equal(await access.locator('arke-chat #message').inputValue(), 'keep the shared draft');
+      assert.equal(await access.evaluate(() => ArkeAuth.key()), 'chat');
+      // Even stale queued UI actions cannot reopen the retired room or send with its old key.
+      await access.evaluate(async () => { document.querySelector('#project-toggle').click(); await document.querySelector('arke-projects').send(); });
+      roomReadGate.release(); await access.evaluate(() => window.oldRoomRead); roomReadGate = null;
+      roomPostGate.release();
+      const storageKey = 'arke.project.pending.legacy./private-room';
+      if (!loseReply) await access.waitForFunction(key => sessionStorage.getItem(key) === null, storageKey);
+      fallbackGate.release();
+      await access.locator('#error').filter({ hasText: 'fallback listing unavailable' }).waitFor();
+      await access.waitForTimeout(50);
+      roomPostGate = null; fallbackGate = null;
+      assert.deepEqual(await lockedRoom(), emptyRoom);
+      assert.equal(roomRequests.length, afterLock, 'late replies must not restart polling or send again');
+      const stored = await access.evaluate(key => JSON.parse(sessionStorage.getItem(key) || 'null'), storageKey);
+      assert.equal(stored?.request_id || null, loseReply ? receipt : null);
+      // A lost old response remains recoverable only when owner access is explicitly restored.
+      await enterOwner('owner'); await access.locator('#lock-owner').waitFor();
+      await access.locator('#project-toggle').click(); await access.locator('arke-projects #feed article').waitFor();
+      assert.equal(await access.evaluate(() => document.querySelector('arke-projects').pending?.request_id || null), loseReply ? receipt : null);
+      if (loseReply) await access.locator('arke-projects #stop-retrying').click();
+      await access.locator('#lock-owner').click(); await chatReady();
+    }
 
     // Even a revoked fallback credential must remove the private view before
     // its validation fails. Re-entering valid chat access starts with no private draft.

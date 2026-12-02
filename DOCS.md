@@ -583,6 +583,9 @@ Notifications are best-effort: there is one worker and at most 128 active topic 
 per bus, excess new topics are skipped while full, failed sends are not retried, and
 unsent summaries are discarded on shutdown. This bounds traffic and memory even when
 ntfy is slow or unavailable. No notification state is replayed after a restart.
+The HTTP timeout limits network inactivity, not total request duration. A server that
+continually trickles response headers can stall notification delivery until that request
+ends or Arke restarts; bus messages continue normally.
 
 Arke currently publishes without an ntfy token. Topic access is controlled by your ntfy
 server; Arke's chat permissions do not carry over to ntfy subscriptions. On an open ntfy

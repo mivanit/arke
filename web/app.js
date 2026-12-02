@@ -78,7 +78,7 @@ async function load(preferred, supplied, reconnect = false) {
   $('create').hidden = !can('arke.agent.create') || !profiles.length;
   $('identity').textContent = info.user ? 'Signed in as ' + info.user.name : '';
   $('project-toggle').hidden = !info.projects;
-  if (!info.projects) { room.hidden = true; room.open({ request, enabled: false }); }
+  if (!info.projects) clearProjects();
   else if (!room.hidden) room.open({ request, enabled: true, user: info.user, canSend: can('arke.project.send') });
   $('login').hidden = true; $('workspace').hidden = false; $('lock').hidden = false; $('error').textContent = '';
   select(info.conversations.some(c => c.id === candidate) ? candidate : info.shared || info.conversations[0]?.id, reconnect);
@@ -90,10 +90,13 @@ function cancelOwner() {
   authAttempt++; $('owner-login').hidden = true; $('owner-key').value = ''; $('owner-error').textContent = '';
   $('owner-login').querySelector('button').disabled = false;
 }
+function clearProjects() {
+  room.open({ request, enabled: false }); room.hidden = true; $('project-toggle').hidden = true;
+}
 function clearView() {
   loading++; selected = undefined; info = undefined;
   chat.open({ id: null, request }); chat.hidden = true;
-  room.open({ request, enabled: false }); room.hidden = true; $('project-toggle').hidden = true; $('identity').textContent = '';
+  clearProjects(); $('identity').textContent = '';
   $('workspace').hidden = true; $('login').hidden = false; $('lock').hidden = true;
   $('sidebar-toggle').hidden = true; closeSidebar();
   $('dashboard').hidden = true; $('select').replaceChildren(); $('profiles').replaceChildren();
@@ -155,12 +158,14 @@ $('lock-owner').onclick = () => {
   cancelOwner(); loading++;
   const shared = info?.shared, sameConversation = shared && selected === shared;
   const fallback = ArkeAuth.lockOwner(); request = ArkeAuth.bind();
+  // Retire the owner-bound room transport before any asynchronous fallback read.
+  clearProjects();
   if (!fallback) { clearView(); return; }
   $('show-archived').checked = false;
   // Remove private data immediately, even if the fallback credential was revoked.
   if (!sameConversation) clearView();
   else {
-    info = { ...info, role: 'chat', profiles: [], conversations: info.conversations.filter(c => c.id === shared) };
+    info = { ...info, role: 'chat', projects: false, profiles: [], conversations: info.conversations.filter(c => c.id === shared) };
     $('agents').hidden = true; $('dashboard').hidden = true; $('create').hidden = true;
     $('sidebar-toggle').hidden = true; closeSidebar();
     $('select').replaceChildren(); $('profiles').replaceChildren();
@@ -196,6 +201,7 @@ if (ArkeAuth.key()) authenticate(ArkeAuth.key());
 chat.addEventListener('access-revoked', () => { cancelOwner(); ArkeAuth.clear(); request = ArkeAuth.bind(); clearView(); $('error').textContent = 'Access changed. Sign in again.'; });
 room.addEventListener('access-revoked', () => { cancelOwner(); ArkeAuth.clear(); request = ArkeAuth.bind(); clearView(); $('error').textContent = 'Access changed. Sign in again.'; });
 $('project-toggle').onclick = () => {
+  if (!info?.projects) return;
   room.hidden = !room.hidden;
   room.open({ request, enabled: !room.hidden, user: info?.user, canSend: can('arke.project.send') });
   chat.hidden = !room.hidden || !selected;

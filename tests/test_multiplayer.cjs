@@ -175,6 +175,116 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
       assert.deepEqual(result, { retained: true, attempts: 3, samePayload: true, accepted: 1, cleared: true, definiteRejectionCleared: true }, tag + ': ' + status);
     }
 
+    // Explicit local recovery must work even when every retry would be rejected.
+    const recoveryChecks = await page.evaluate(async () => {
+      const results = [];
+      for (const tag of ['arke-chat', 'arke-projects']) {
+        for (const acceptedInitially of [false, true]) {
+          const component = document.createElement(tag); document.body.append(component);
+          const chat = tag === 'arke-chat', id = 'recover-' + tag + '-' + acceptedInitially;
+          const sent = [], accepted = new Set(); let originalID, active = 'old-turn';
+          component.follow = () => {}; component.pollSoon = () => {};
+          const request = async (path, options) => {
+            if (!options?.body) return { can_send: true, projects: [{ path: '/' + id }] };
+            const message = JSON.parse(options.body); sent.push(message);
+            if (!originalID) {
+              originalID = message.request_id;
+              if (acceptedInitially) accepted.add(originalID);
+              throw new TypeError('connection lost');
+            }
+            if (message.request_id === originalID) throw Object.assign(new Error('cannot retry this request'), { status: acceptedInitially ? 403 : 409 });
+            accepted.add(message.request_id); return {};
+          };
+          const open = async () => {
+            if (chat) {
+              await component.open({ id, request, viewer: { id: 'recover-user' } });
+              component.render({ id, name: 'Agent', state: active ? 'running' : 'idle', active, paused: false, archived: false, queue: [], history: [], approvals: [], abilities: { send: true, interrupt: true }, controls: {} });
+            } else {
+              await component.open({ request, enabled: false });
+              await component.open({ request, enabled: true, user: { id: 'recover-user' }, canSend: true });
+            }
+          };
+          await open();
+          const input = component.$(chat ? 'message' : 'text');
+          input.value = 'Original message'; if (chat) component.$('interrupt').checked = true;
+          await component.send();
+          const key = chat ? component.pendingKey(id) : component.storageKey();
+          active = null; await open();
+          const restored = component.pending?.request_id === originalID;
+          await component.send();
+          const retriedOriginal = JSON.stringify(sent[0]) === JSON.stringify(sent[1]);
+          input.value = 'Edited draft';
+          const visible = !component.$('retry-recovery').hidden && !component.$('stop-retrying').disabled;
+          const honest = component.$('retry-recovery').textContent.includes('Stopping retries does not cancel it');
+          const count = sent.length, serverCount = accepted.size;
+          component.$('stop-retrying').click();
+          const localOnly = sent.length === count && accepted.size === serverCount;
+          const cleared = !component.pending && sessionStorage.getItem(key) === null && component.$('retry-recovery').hidden;
+          const keptDraft = input.value === 'Edited draft';
+          await open();
+          const forgotten = !component.pending && input.value === '';
+          input.value = 'Edited draft'; await component.send();
+          const last = sent.at(-1);
+          results.push({ tag, acceptedInitially, restored, retriedOriginal, visible, honest, localOnly, cleared, keptDraft, forgotten,
+            recovered: last.request_id !== originalID && last.text === 'Edited draft' && (!chat || !last.interrupt) && !component.pending,
+            accepted: accepted.size });
+          component.remove();
+        }
+      }
+      return results;
+    });
+    for (const { tag, acceptedInitially, ...result } of recoveryChecks) {
+      assert.deepEqual(result, { restored: true, retriedOriginal: true, visible: true, honest: true, localOnly: true, cleared: true, keptDraft: true, forgotten: true, recovered: true, accepted: acceptedInitially ? 2 : 1 }, tag + ': accepted=' + acceptedInitially);
+    }
+
+    // An older request can finish after reopening, stopping retries and submitting anew.
+    const recoveryRaces = await page.evaluate(async () => {
+      const results = [];
+      for (const tag of ['arke-chat', 'arke-projects']) {
+        for (const fails of [false, true]) {
+          const component = document.createElement(tag); document.body.append(component);
+          component.follow = () => {}; component.pollSoon = () => {};
+          const chat = tag === 'arke-chat', id = 'race-' + tag + '-' + fails;
+          const replies = [], sent = [];
+          const request = async (path, options) => {
+            if (!options?.body) return { can_send: true, projects: [{ path: '/' + id }] };
+            sent.push(JSON.parse(options.body));
+            return new Promise((resolve, reject) => replies.push({ resolve, reject }));
+          };
+          const open = async (user = 'original-user') => {
+            if (chat) {
+              await component.open({ id, request, viewer: { id: user } });
+              component.render({ id, name: 'Agent', state: 'idle', active: null, queue: [], history: [], approvals: [], abilities: { send: true }, controls: {} });
+            } else {
+              await component.open({ request, enabled: false });
+              await component.open({ request, enabled: true, user: { id: user }, canSend: true });
+            }
+          };
+          await open();
+          const input = component.$(chat ? 'message' : 'text'); input.value = 'Original';
+          const original = component.send(), oldID = component.pending.request_id;
+          const key = chat ? component.pendingKey(id) : component.storageKey();
+          component.$('stop-retrying').click(); component.stopRetrying();
+          const blocked = component.$('stop-retrying').disabled && component.pending.request_id === oldID;
+          await open('different-user'); component.stopRetrying();
+          const isolated = JSON.parse(sessionStorage.getItem(key)).request_id === oldID;
+          await open(); component.$('stop-retrying').click();
+          input.value = 'New draft'; const replacement = component.send(), newID = component.pending.request_id;
+          if (fails) replies[0].reject(Object.assign(new Error('old rejection'), { status: 400 }));
+          else replies[0].resolve({});
+          await original;
+          const safe = component.pending.request_id === newID && JSON.parse(sessionStorage.getItem(key)).request_id === newID && input.value === 'New draft' && component.sending;
+          replies[1].resolve({}); await replacement;
+          results.push({ tag, fails, blocked, isolated, safe, twoRequests: sent.length === 2 && oldID !== newID, cleared: !component.pending && sessionStorage.getItem(key) === null });
+          component.remove();
+        }
+      }
+      return results;
+    });
+    for (const { tag, fails, ...result } of recoveryRaces) {
+      assert.deepEqual(result, { blocked: true, isolated: true, safe: true, twoRequests: true, cleared: true }, tag + ': fails=' + fails);
+    }
+
     const eventChecks = await page.evaluate(async () => {
       const chat = document.createElement('arke-chat'); document.body.append(chat);
       let stream, revoked = false;

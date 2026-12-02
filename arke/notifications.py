@@ -104,7 +104,7 @@ class Notifier:
             self.changed.notify_all()
 
     def close(self) -> None:
-        """Drop unsent summaries; allow at most the current bounded HTTP call to finish."""
+        """Drop unsent summaries; an in-flight HTTP call is not cancelled."""
         with self.changed:
             self.closed = True
             self.pending.clear()

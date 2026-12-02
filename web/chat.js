@@ -69,6 +69,8 @@ export class ArkeChat extends HTMLElement {
       input[type=checkbox] { width:14px; height:14px; margin:0; accent-color:var(--chat-accent); }
       #send { margin-left:auto; background:var(--chat-accent); border-color:var(--chat-accent); color:var(--chat-surface); padding:7px 16px; }
       .compose-footnote { display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px 12px; margin-top:8px; font-size:10px; color:var(--chat-muted); }
+      #retry-recovery { display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; margin-top:10px; font-size:12px; color:var(--chat-muted); }
+      #retry-recovery span { flex:1 1 240px; }
       .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
       dialog { width:min(800px,90vw); max-height:85vh; padding:24px; color:inherit; background:var(--chat-surface); border:1px solid var(--chat-line); border-radius:12px; box-shadow:0 20px 80px #0004; }
       dialog::backdrop { background:#10182866; } dialog pre { max-height:65vh; margin-top:16px; }
@@ -85,6 +87,7 @@ export class ArkeChat extends HTMLElement {
       <div class="attention"><div id="approvals"></div><div id="queue"></div></div>
       <form id="compose"><div class="composer"><label for="message" class="sr-only">Message</label><textarea id="message" required maxlength="100000" placeholder="Message your agent…" rows="2"></textarea>
         <div class="compose-actions"><label id="interrupt-label" hidden><input type="checkbox" id="interrupt"> Interrupt and redirect</label><button id="send" type="submit">Send</button></div></div>
+        <div id="retry-recovery" hidden><span>This message may already have been accepted. Stopping retries does not cancel it. Check the conversation before sending it again.</span><button id="stop-retrying" type="button">Stop retrying</button></div>
         <div class="compose-footnote"><span id="send-hint">Messages run in order.</span><span class="keyboard-hint">Ctrl / ⌘ + Enter to send</span></div>
       </form>
     </section><dialog id="detail" aria-label="Full output"><button id="close-detail">Close</button><pre id="detail-text"></pre></dialog>`;
@@ -95,6 +98,7 @@ export class ArkeChat extends HTMLElement {
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); this.send(); }
     };
     this.$('message').oninput = () => this.resizeComposer();
+    this.$('stop-retrying').onclick = () => this.stopRetrying();
     this.$('resume').onclick = () => this.lifecycle('resume');
     this.$('stop').onclick = () => this.lifecycle('stop', 'after_turn');
     this.$('stop-now').onclick = () => this.lifecycle('stop', 'now');
@@ -122,6 +126,7 @@ export class ArkeChat extends HTMLElement {
     if (draft) this.pending = draft.pending;
     if (this.pending) { this.$('message').value = this.pending.text; this.$('send').textContent = 'Retry same message'; }
     else this.$('send').textContent = 'Send';
+    this.renderRetryRecovery();
     if (draft) { this.$('message').value = draft.text; this.$('interrupt').checked = draft.interrupt; }
     this.resizeComposer(); this.$('empty').hidden = true; this.$('history').hidden = false; this.$('interrupt-label').hidden = true;
     this.controller = new AbortController();
@@ -173,6 +178,7 @@ export class ArkeChat extends HTMLElement {
 
   renderControls() {
     const s = this.snapshot;
+    this.renderRetryRecovery();
     this.$('send').disabled = this.sending || !this.can('send') || !s || (!!s.archived && !this.pending);
     this.$('send').textContent = this.pending ? (s?.archived ? 'Check delivery' : 'Retry same message') : s?.paused || s?.held ? 'Queue message' : 'Send';
     this.$('message').disabled = !this.can('send') || !!s?.archived;
@@ -198,6 +204,19 @@ export class ArkeChat extends HTMLElement {
       const stored = JSON.parse(sessionStorage.getItem(key) || 'null');
       if (stored?.request_id === pending.request_id) sessionStorage.removeItem(key);
     } catch { /* memory-only */ }
+  }
+
+  renderRetryRecovery() {
+    this.$('retry-recovery').hidden = !this.pending || !!this.sending;
+    this.$('stop-retrying').disabled = !this.pending || !!this.sending;
+  }
+  stopRetrying() {
+    if (!this.pending || this.sending) return;
+    // Only forget the browser's retry receipt; accepted work is unaffected.
+    this.clearStoredPending(this.pendingKey(this.id), this.pending);
+    this.pending = null;
+    this.$('error').textContent = this.snapshot?.error || '';
+    this.renderControls();
   }
 
   async send() {
