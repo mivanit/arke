@@ -1,0 +1,24 @@
+# Personal web tokens, shared conversations. Paths are relative to this file.
+# See MULTIPLAYER.md for setup and migration. Login to the native subscription
+# separately in the dedicated native_home; web tokens never reach the worker.
+[web]
+host = "127.0.0.1"
+port = 7782
+allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
+# For local TLS termination, set allowed_hosts to your public hostname and uncomment:
+# trusted_proxies = ["127.0.0.1", "::1"] # Proxy must preserve Host and set X-Forwarded-Proto.
+state_dir = ".local/multiplayer-state"
+named_users = true
+shared_profiles = ["team"]
+title = "Shared agents"
+# Enable the bus and /humans with an explicit, separate bus configuration:
+# dashboard = true
+# bus_config = "bus.example.toml"
+
+[profiles.team]
+harness = "codex"
+runner = "container"
+image = "arke-agent:local"
+cwd = ".local/multiplayer-workspace"
+native_home = ".local/multiplayer-native"
+instructions = "You work with multiple people in a shared conversation. Arke supplies each message's author. Finish the current task; do not automatically continue."

@@ -17,7 +17,9 @@ SCHEMA: dict[str, dict[str, type[Any] | tuple[type[Any], ...]]] = {
         "tailscale": bool,
         "state_dir": str,
         "log_file": str,
+        "assets_dir": str,
         "ntfy_url": str,
+        "ntfy_interval": (int, float),
         "horatio_url": str,
         "stale_seconds": (int, float),
         "process_interval": (int, float),
@@ -90,13 +92,14 @@ def server_key(values: dict[str, Any]) -> str:
     )
 
 
-def load() -> dict[str, Any]:
-    filename: Path = config_file()
+def load(filename: Path | None = None) -> dict[str, Any]:
+    explicit = filename is not None
+    filename = filename if filename is not None else config_file()
     try:
         with filename.open("rb") as stream:
             data: dict[str, Any] = tomllib.load(stream)
     except FileNotFoundError:
-        if not os.environ.get("ARKE_CONFIG"):
+        if not explicit and not os.environ.get("ARKE_CONFIG"):
             return {}
         raise
     except tomllib.TOMLDecodeError as e:
@@ -122,14 +125,14 @@ def load() -> dict[str, Any]:
                 )
             if key == "port" and not 1 <= value <= 65535:
                 raise ValueError(f"{filename}: server.port must be between 1 and 65535")
-            if key in ("stale_seconds", "process_interval") and (
+            if key in ("stale_seconds", "process_interval", "ntfy_interval") and (
                 not math.isfinite(value) or value <= 0
             ):
                 raise ValueError(
                     f"{filename}: server.{key} must be a finite number greater than zero"
                 )
             if (
-                key in ("state_dir", "log_file", "url", "key_file")
+                key in ("state_dir", "log_file", "assets_dir", "url", "key_file")
                 and not value.strip()
             ):
                 raise ValueError(f"{filename}: {section}.{key} must not be empty")

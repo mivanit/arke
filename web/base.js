@@ -60,9 +60,9 @@ function netShow() {
   el.setAttribute(el.hasAttribute("data-tip") ? "data-tip" : "title", tip);
 }
 addEventListener("DOMContentLoaded", () => setInterval(netShow, 1000));
-async function netFetch(url, opts) {
+async function netFetch(url, opts, fetcher = ArkeAuth.fetch) {
   try {
-    const r = await ArkeAuth.fetch(url, opts);
+    const r = await fetcher(url, opts);
     net.ok = Date.now(); net.fails = 0; netShow();
     return r;
   } catch (e) {

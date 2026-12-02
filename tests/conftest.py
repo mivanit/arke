@@ -55,4 +55,5 @@ def bus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Any]:
     monkeypatch.setattr(server, "WAKE_BATCH_S", 0)
     created: server.Bus = server.Bus(tmp_path / "state.sqlite3")
     yield created
+    created.begin_shutdown()
     created.store.close()

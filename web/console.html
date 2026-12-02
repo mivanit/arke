@@ -389,7 +389,7 @@ pre code { border: 0; padding: 0; background: none; }
 <header class="top">
   <h1><a href="#">arke</a></h1>
   <span class="host" id="host"></span>
-  <nav class="nav" aria-label="Pages"><a href="#" aria-current="page">console</a><a id="analytics" href="/analytics" title="Who was doing what and when: activity, files, messages, tokens, processes">analytics</a><a id="analytics3d" href="/analytics3d" title="The same history in 3D: the files as a city, the agents as columns through time">3D</a></nav>
+  <nav class="nav" aria-label="Pages"><a id="managed-link" hidden href="conversations">agents</a><a href="#" aria-current="page">console</a><a id="analytics" href="/analytics" title="Who was doing what and when: activity, files, messages, tokens, processes">analytics</a><a id="analytics3d" href="/analytics3d" title="The same history in 3D: the files as a city, the agents as columns through time">3D</a></nav>
   <button class="waiting" id="waiting" type="button" hidden title="Messages to you that you haven't answered: click to see them"></button>
   <span class="netstat wait" id="netstat" role="status" data-tip="">connecting</span>
   <span class="conn" id="conn" role="status"></span>
@@ -759,9 +759,9 @@ function rerenderText() {
 
 window.addEventListener("arke-unlocked", () => poll(true));
 
-async function api(path, opts = {}) {
+async function api(path, opts = {}, fetcher = netFetch) {
   let r;
-  try { r = await netFetch(path, { ...opts, headers: { "Content-Type": "application/json", "X-Agent-As": "human", "X-Agent-Via": "console" } }); }
+  try { r = await fetcher(path, { ...opts, headers: { "Content-Type": "application/json", "X-Agent-As": "human", "X-Agent-Via": "console" } }); }
   catch (e) { if (e.key) throw e; throw new Error(`${BUS_LABEL}: ${e.message}`); }  // a locked page isn't a network problem
   if (!(r.headers.get("Content-Type") || "").startsWith("application/json"))
     throw new Error(`${BUS_LABEL} isn't the arke server (it answered ${path} with ${r.headers.get("Content-Type") || "no content type"}). `
@@ -1379,7 +1379,7 @@ function renderAgent(a) {
         <div><dt>Directory</dt><dd class="lclip" data-tip="${esc(a.cwd)}"><bdi>${esc(a.cwd) || "–"}</bdi></dd></div>
         <div><dt>Mail</dt><dd data-tip="${esc(a.unread ? "unread: " + (a.unread_ids || []).map(i => "#" + i).join(" ") : "nothing unread")}">${a.unread ? `${a.unread} unread` : "all read"}</dd></div>
         ${a.wake?.status ? `<div><dt>Wake-up</dt><dd class="wk ${esc(a.wake.status)}" data-tip="${esc(`${a.wake.detail || ""} (${clock(a.wake.at)}${a.wake.tries ? `, tried ${a.wake.tries}×` : ""})`)}">${esc(a.wake.status)} · ${hm(t - a.wake.at) === "now" ? "now" : hm(t - a.wake.at) + " ago"}</dd></div>` : ""}
-      </dl>`;
+      </dl>${a.managed ? `<a class="btn" href="conversations#${encodeURIComponent(a.managed)}">Open conversation</a>` : ""}`;
   }
   if (changed("files", a.files)) {
     const files = a.files || [];
@@ -1682,7 +1682,7 @@ function msgLi(m, fresh) {
   const where = `sent from ${m.host}${m.cwd ? ":" + m.cwd : ""}`;
   const collapse = feedCollapses(m);
   return `<li class="msg${cls}${m.mode === "board" ? " board" : ""}${fresh ? " new" : ""}" data-id="${m.id}" ${band(m.from, m.to[0]?.name || "")}><time datetime="${new Date(m.ts * 1000).toISOString()}" tabindex="0" data-tip="${esc(where)}">${clock(m.ts)}</time>
-      <div><div class="route">${m.from === "human" ? `<span class="who">you</span>` : agentLink(m.from, "who")}${m.fromAs ? ` <span class="sub" data-tip="sent before it was renamed">(as ${esc(m.fromAs)})</span>` : ""} → ${m.to.map(recipient).join(", ")}${m.mode === "board" ? ' <span class="board-tag">board</span>' : ""}</div>
+      <div><div class="route">${m.from === "human" ? `<span class="who">${esc(m.author?.name || "human")}</span>` : agentLink(m.from, "who")}${m.fromAs ? ` <span class="sub" data-tip="sent before it was renamed">(as ${esc(m.fromAs)})</span>` : ""} → ${m.to.map(recipient).join(", ")}${m.mode === "board" ? ' <span class="board-tag">board</span>' : ""}</div>
       ${txt(m.text, collapse)}</div></li>`;
 }
 // older messages: one page at a time below the oldest shown (the feed is newest first)
@@ -1838,7 +1838,13 @@ $("pscope").addEventListener("change", e => {
 });
 $("text").addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("compose").requestSubmit(); });
 const pendingSends = new Map();  // an uncertain response retries the same operation, not a second message
-let sending = false;
+let sending = false, sendEpoch = 0;
+window.addEventListener('arke-access-changed', () => {
+  sendEpoch++; draftRevision++; sending = false;
+  $("text").value = ""; $("to").value = "";
+  $("status").textContent = ""; $("send-err").textContent = "";
+  $("compose").querySelector('button[type="submit"]').disabled = false;
+});
 $("compose").addEventListener("submit", async e => {
   e.preventDefault();
   if (sending) return;
@@ -1847,15 +1853,21 @@ $("compose").addEventListener("submit", async e => {
   const status = $("status");
   status.textContent = ""; $("send-err").textContent = "";
   if (!to.length || !text) { status.className = "status err"; status.textContent = "Add a recipient and a message."; return; }
-  const body = { to, text, mode: $("mode-board").checked ? "board" : "notify" }, key = JSON.stringify(body);
-  if (!pendingSends.has(key)) pendingSends.set(key, Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join(""));
-  body.request_id = pendingSends.get(key);
+  const body = { to, text, mode: $("mode-board").checked ? "board" : "notify" }, epoch = sendEpoch;
+  const key = JSON.stringify([ArkeAuth.key(), body]);
+  if (!pendingSends.has(key)) pendingSends.set(key, {
+    id: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join(""),
+    fetch: ArkeAuth.bindFetch(),
+  });
+  const pending = pendingSends.get(key);
+  body.request_id = pending.id;
   sending = true;
   const button = $("compose").querySelector('button[type="submit"]');
   button.disabled = true;
   try {
-    const r = await api("/send", { method: "POST", body: JSON.stringify(body) });
-    if (pendingSends.get(key) === body.request_id) pendingSends.delete(key);
+    const r = await api("/send", { method: "POST", body: JSON.stringify(body) }, (url, opts) => netFetch(url, opts, pending.fetch));
+    if (pendingSends.get(key) === pending) pendingSends.delete(key);
+    if (epoch !== sendEpoch) return;
     if (draftRevision === revision && $("text").value === typed) {  // only clear an untouched submission
       $("text").value = "";
       // sent from another page: the next message is for this one, as if the draft had been empty on arrival
@@ -1867,12 +1879,12 @@ $("compose").addEventListener("submit", async e => {
       + (r.ambiguous || []).map(x => ` Note: ${x.name} is also an old name of ${x.also_old_name_of.join(", ")}; delivered to the current ${x.name}.`).join("");
     poll(true);
   } catch (err) {  // stays until the next send attempt; the typed message is kept
+    if (epoch !== sendEpoch) return;
     const refused = err.status >= 400 && err.status < 500;  // the bus answered no; nothing was sent
     status.className = "status err"; status.textContent = `${refused ? "Not sent" : "Send not confirmed"}: ${err.message}`;
     $("send-err").textContent = refused ? `Not sent: ${err.message}` : `Send not confirmed. Retry to check the same message: ${err.message}`;
   } finally {
-    sending = false;
-    button.disabled = false;
+    if (epoch === sendEpoch) { sending = false; button.disabled = false; }
   }
 });
 

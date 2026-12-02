@@ -14,7 +14,16 @@ const read = name => fs.readFileSync(path.join(path.dirname(__dirname), 'web', n
 const readEventsSrc = (s => s.slice(s.indexOf('async function readEvents('), s.indexOf('// ---------- view state')))(read('analytics-page.js'));
 // what readEvents and load() use from the rest of analytics-page.js: a whole-log load (no checkpoint, nothing to reload)
 const wholeLog = () => ({ LIMIT: 20000, loadedFrom: -Infinity, cpHours: {}, wantedFrom: () => null, staleWindow: () => false, resetEvents() {}, loadedSpan: () => 'in the log' });
-const readAsset = name => fs.readFileSync(path.join(path.dirname(__dirname), '.local/web', name), 'utf8');
+const assetRoot = process.env.ARKE_TEST_ASSETS || path.join(path.dirname(__dirname), '.local/web');
+let assetDirectory;
+const readAsset = name => {
+  if (!assetDirectory) {
+    const resolved = spawnSync('python3', ['-m', 'arke.assets', 'path', '--directory', assetRoot], { encoding: 'utf8', cwd: path.dirname(__dirname) });
+    assert.equal(resolved.status, 0, resolved.stderr);
+    assetDirectory = resolved.stdout.trim();
+  }
+  return fs.readFileSync(path.join(assetDirectory, name), 'utf8');
+};
 function playwright() {
   try { return require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright'); }
   catch { throw new Error('Run make setup-browser, or set ARKE_PLAYWRIGHT_MODULE to an existing installation.'); }
@@ -1353,6 +1362,52 @@ async function humanHistoryAndFileIdentity() {
   } finally { await browser.close(); }
 }
 
+async function consoleIdentityRetries() {
+  const { chromium } = playwright();
+  const browser = await chromium.launch({ executablePath: chrome(chromium), headless: true });
+  try {
+    const page = await browser.newPage(), sends = [], errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.addInitScript(() => sessionStorage.setItem('arke.key', 'alice'));
+    await page.route('http://identity.test/**', async route => {
+      const request = route.request(), url = new URL(request.url());
+      if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: read('console.html') });
+      if (url.pathname.startsWith('/vendor/')) return route.fulfill({ contentType: 'text/javascript', body: readAsset(url.pathname.slice(8)) });
+      if (url.pathname.endsWith('.js')) return route.fulfill({ contentType: 'text/javascript', body: read(url.pathname.slice(1)) });
+      if (url.pathname.endsWith('.css')) return route.fulfill({ contentType: 'text/css', body: read(url.pathname.slice(1)) });
+      if (url.pathname === '/lock') return route.fulfill({ status: 401, json: {} });
+      if (url.pathname === '/send') {
+        sends.push({ auth: request.headers().authorization, ...request.postDataJSON() });
+        if (sends.length === 1) return route.abort(); // Accepted on server; response lost.
+        return route.fulfill({ json: { id: 2, reach: ['alpha'], mode: 'notify' } });
+      }
+      return route.fulfill({ json: url.pathname === '/agents' ? [agent('alpha')] : url.pathname === '/resolve' ? { unknown: [], unsubscribed: [], reach: ['alpha'], unreachable: [] } : [] });
+    });
+    await page.goto('http://identity.test/');
+    await page.waitForFunction(() => agents.length === 1);
+    await page.fill('#to', 'alpha'); await page.fill('#text', 'one message');
+    await page.click('#compose button[type=submit]');
+    await page.waitForFunction(() => document.getElementById('send-err').textContent.includes('Send not confirmed'));
+    await page.evaluate(async () => {
+      window.oldSend = [...pendingSends.values()][0].fetch;
+      await ArkeAuth.fetch('/lock').catch(() => {});
+    });
+    assert.equal(await page.locator('#text').inputValue(), '');
+    await page.locator('dialog input').fill('bob'); await page.locator('dialog button').click();
+    await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#text').inputValue(), '');
+    assert.match(await page.evaluate(async () => { try { await window.oldSend('/send', { method: 'POST', body: '{}' }); } catch (error) { return error.message; } }), /previous account/);
+    assert.equal(sends.length, 1, 'old receipt cannot be retried with the new account');
+    await page.fill('#to', 'alpha'); await page.fill('#text', 'one message');
+    await page.click('#compose button[type=submit]');
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Sent to'));
+    assert.equal(sends[0].auth, 'Bearer alice'); assert.equal(sends[1].auth, 'Bearer bob');
+    assert.notEqual(sends[0].request_id, sends[1].request_id);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+  console.log('ok: console retries and drafts stay with their original credentials');
+}
+
 async function experimentalKeyAccess() {
   const { chromium } = playwright();
   const browser = await chromium.launch({ executablePath: chrome(chromium), headless: true,
@@ -1420,9 +1475,10 @@ async function experimentalKeyAccess() {
         await p.fill('#to', 'alpha'); await p.fill('#text', 'preserve this draft');
         await p.click('#compose button[type=submit]');
         await p.locator('dialog[open]').waitFor();
-        assert.equal(await p.locator('#text').inputValue(), 'preserve this draft');
+        assert.equal(await p.locator('#text').inputValue(), '', 'locking clears the previous account draft');
         await unlock(key); await p.locator('dialog[open]').waitFor({ state: 'hidden' });
         assert.equal(sends.length, 1, 'unlock never replays a mutation');
+        await p.fill('#to', 'alpha'); await p.fill('#text', 'preserve this draft');
         await p.click('#compose button[type=submit]');
         await p.waitForFunction(() => document.querySelector('#status').textContent.includes('Sent to'));
         assert.equal(sends.length, 2);
@@ -2223,4 +2279,4 @@ async function demoSite() {
   console.log('ok: the static demo draws the console, both analytics pages and the 3D city from the fake bus, from a subpath');
 }
 
-(async () => { await markdownIsInert(); await browserOriginIsolation(); await experimentalKeyAccess(); analyticsIdentity(); analyticsFileTargets(); await analyticsFiles(); await analyticsRoofRefresh(); await analyticsSizeRefresh(); await analyticsSizeBatching(); await analyticsHistoryRaces(); analyticsStressLayout(); analyticsCheckpointEquivalence(); await analyticsReloadEarlier(); analyticsCrossBeforeLoad(); await analyticsLoad(); await analyticsRecovery(); await analyticsMatrix(); await analyticsSingleAgentLayout(); await consoleUI(); await consoleHighlighting(); await consoleRaces(); await humanHistoryAndFileIdentity(); await analytics3dResilience(); analytics3dStablePlaces(); await analytics3dNotes(); await prefsFromLinks(); await connectionLight(); await analyticsWidthAfterEmpty(); await horatioOff(); await phoneWidth(); await composeKeys(); await consoleBadMarkdownAndMissingAgent(); await draftKeepsTo(); await draftKeepsDeliveryMode(); await boardPreviewAndGitHost(); await stackedTranscriptBounded(); await pagesKeepState(); await analyticsRefreshDuringBrush(); await demoSite(); })().catch(e => { console.error(e); process.exitCode = 1; });
+(async () => { await markdownIsInert(); await browserOriginIsolation(); await experimentalKeyAccess(); await consoleIdentityRetries(); analyticsIdentity(); analyticsFileTargets(); await analyticsFiles(); await analyticsRoofRefresh(); await analyticsSizeRefresh(); await analyticsSizeBatching(); await analyticsHistoryRaces(); analyticsStressLayout(); analyticsCheckpointEquivalence(); await analyticsReloadEarlier(); analyticsCrossBeforeLoad(); await analyticsLoad(); await analyticsRecovery(); await analyticsMatrix(); await analyticsSingleAgentLayout(); await consoleUI(); await consoleHighlighting(); await consoleRaces(); await humanHistoryAndFileIdentity(); await analytics3dResilience(); analytics3dStablePlaces(); await analytics3dNotes(); await prefsFromLinks(); await connectionLight(); await analyticsWidthAfterEmpty(); await horatioOff(); await phoneWidth(); await composeKeys(); await consoleBadMarkdownAndMissingAgent(); await draftKeepsTo(); await draftKeepsDeliveryMode(); await boardPreviewAndGitHost(); await stackedTranscriptBounded(); await pagesKeepState(); await analyticsRefreshDuringBrush(); await demoSite(); })().catch(e => { console.error(e); process.exitCode = 1; });

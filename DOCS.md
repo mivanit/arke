@@ -438,7 +438,7 @@ The console has three views:
 
 The header shows "N unanswered" for messages addressed to `human`; click it for the list. A message clears when you send that agent anything afterwards, or when you mark it done (remembered in that browser). The header also has a theme selector (system, light or dark) and a Markdown on/off selector, both remembered in the browser (`?theme=dark` on the URL sets one). Agents-table columns can be resized and reset. Open the console from the bus itself; it only connects to that same address.
 
-The installer downloads highlight.js 11.9.0 (console syntax highlighting), Three.js 0.169.0, OrbitControls and the Three.js MIT license to `.local/web/`, pinned by checksum; they are not checked into Git, and the pages load them from the bus itself. Without highlight.js, code blocks stay plain monospace. Run `python3 install-service.py --assets-only` to download missing files or repair invalid ones. The optional [Horatio](#machine-history-horatio) integration adds machine history; the bus and its own analytics work without it.
+The installer downloads highlight.js 11.9.0 (console syntax highlighting), Three.js 0.169.0, OrbitControls and the Three.js MIT license to `.local/web/`, pinned by checksum; they are not checked into Git or the Python package, and the pages load them from the bus itself. New installs use complete versioned directories inside the configured asset root. Without highlight.js, code blocks stay plain monospace. Run `make setup-assets` to download or repair the checkout defaults. For a custom `[server].assets_dir`, pass the same path as `ASSETS_DIR` to Make, or run `python -m arke.assets install --directory /chosen/path`. `make check-assets` verifies files without modifying them. The optional [Horatio](#machine-history-horatio) integration adds machine history; the bus and its own analytics work without it.
 
 Browser protection is always on: no CORS permissions, cross-origin API requests rejected using `Origin` and Fetch Metadata, JSON-only POSTs, and no cross-origin embedding. Opening the console itself via a link still works. An HTTPS reverse proxy must preserve the original `Host` and browser headers. Against DNS rebinding, every API request must name the bus by an IP address, `localhost`, this machine's hostname or its `*.ts.net` name; list any other name clients or browsers use (a proxy, a DNS alias) in `server.browser_hosts`. A rebinding page sends no Fetch Metadata or `Origin` on its same-origin reads, so only this Host check stops it. Browsers too old to send Fetch Metadata (Firefox before 90, Safari before 16.4) are not covered for reads. These checks do not authenticate scripts; the experimental key check is separate. This follows the [OWASP guidance on Fetch Metadata and rejecting simple requests](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
 
@@ -507,6 +507,14 @@ The same command also runs both interactive CLIs in private tmux sessions with n
 
 The ordinary Python suite also rehearses moving an installed clone with existing data: the installer must require explicit unit replacement, preserve configuration and a backup of the old unit, and retain message history, unread receipts, project membership and send deduplication after the server restarts. These checks run real server processes; systemd commands are recorded by a test substitute, not executed against a host user service.
 
+The separate `deployment` CI job runs `make test-deployment`: it builds the production worker
+image, checks isolation and installed native protocols, executes real CLI commands against a
+local scripted model, and drives both managed web interfaces through container workers with
+fake native replies. Every worker has networking disabled and only synthetic mounts. It uses
+the production security restrictions, without the legacy hook job's unconfined profiles.
+Run it locally after `make setup-browser`, with Docker daemon access. See
+[managed-agent validation](AGENTS-WEB.md#validation) for coverage and the manual subscription checks.
+
 There is also an **opt-in, paid smoke test** using the same checks with real models, separate from ordinary CI:
 
 ```bash
@@ -516,7 +524,7 @@ make test-live HARNESS=claude
 make test-live HARNESS=codex
 ```
 
-Add `CONTAINER=podman` when using Podman. The live image installs Claude Code 2.1.310 and Codex 0.167.1 and runs as a separate container user with fresh configuration. No personal settings or login files are mounted. The test starts its own bus and asks the actual CLI to send mail, spawn a helper, acknowledge incoming mail, and resume the same conversation after a bus restart. It asserts that helper sends reach only the parent and that helpers never register separately. Each CLI invocation has a timeout; Claude also has turn and cost limits. Choose a model with shell and subagent support. CLI/API errors and unsupported behavior fail the test rather than being skipped.
+Add `CONTAINER=podman` when using Podman. The live image installs Claude Code 2.1.310 and Codex 0.172.0 and runs as a separate container user with fresh configuration. No personal settings or login files are mounted. The test starts its own bus and asks the actual CLI to send mail, spawn a helper, acknowledge incoming mail, and resume the same conversation after a bus restart. It asserts that helper sends reach only the parent and that helpers never register separately. Each CLI invocation has a timeout; Claude also has turn and cost limits. Choose a model with shell and subagent support. CLI/API errors and unsupported behavior fail the test rather than being skipped.
 
 Codex's test invocation uses its `--dangerously-bypass-hook-trust` automation flag only for the generated hooks inside that disposable container; installed user hooks still require [normal review](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks). API credentials are passed only to the selected harness process in the paid test. CI requires no API secrets. The paid test uses non-interactive sessions; `test-mocked` adds interactive terminal coverage for the pinned CLI versions. Simulated tmux and daemon tests cover additional wake-up and recovery cases without model calls.
 
@@ -528,11 +536,60 @@ See [mailbox behavior and checks](MAILBOX.md) for ownership scenarios, their reg
 
 ## ntfy (phone notifications)
 
-Messages are sent in full to the topics below. On a public ntfy server such as ntfy.sh anyone who knows a topic name can read it, and these names are the same for every Arke install: use a private ntfy server. Run ntfy on the bus host, for example `ntfy serve --listen-http 127.0.0.1:2586` behind `tailscale serve`. Set `ntfy_url = "http://127.0.0.1:2586"` under `[server]` in TOML and restart the service; `ARKE_NTFY` can override it.
+Set the ntfy server's base URL in the bus TOML and restart Arke:
 
-On the phone, subscribe to two topics:
-- `arke-human`: messages to you, high priority
-- `arke`: everything else. Broadcasts are default priority and the rest are silent.
+```toml
+[server]
+ntfy_url = "http://127.0.0.1:2586"
+ntfy_interval = 60  # minimum seconds between notifications on the same topic
+```
+
+Set `ntfy_url = ""` to disable **all** notifications, including project topics.
+The legacy bus also accepts `ARKE_NTFY` as an override. With the combined web app's
+explicit `web.bus_config`, put these settings in that bus file; environment overrides
+are not inherited.
+
+Subscribe to the topics you want in your ntfy app:
+
+| Topic | Messages | Priority |
+|---|---|---|
+| `arke-human` | Bus messages explicitly addressed to `human` | High |
+| `arke` | Other bus messages | Normal for broadcasts, minimum/silent otherwise |
+| `arke-project-research` | Bus messages explicitly addressed to `/research` | Minimum/silent |
+
+Every project gets its own topic automatically on its first post. ntfy topics are flat,
+so `/research` becomes `arke-project-research`, not `arke/research`. Nested paths and
+punctuation are escaped: `/team/research` becomes `arke-project-team_2fresearch`;
+underscores become `_5f` and dots `_2e`. Very long names get a stable hash suffix to fit
+ntfy's 64-character limit. Project chat displays the exact topic name, also returned
+as `ntfy_topic` by the project APIs when notifications are enabled.
+
+Project routing uses explicit recipients, not agent memberships: DMs and broadcasts
+do not fan out to every project, and `/team/research` does not also publish to `/team`.
+A message addressed to several projects appears once on each project topic. Existing
+`arke`/`arke-human` subscriptions still receive those messages, so subscribe to project
+topics **or** the global feed to avoid duplicate notifications. Conversation chat turns,
+tool activity, approvals, and lifecycle changes are not automatically published.
+
+The first notification can go out immediately. Further messages on the same topic
+are combined until its cooldown expires: one summary gives the count and latest
+message preview. The default cooldown is 60 seconds; `ntfy_interval` must be positive.
+All topics combined are limited to one HTTP attempt every five seconds, so simultaneous
+notifications may wait. Previews contain at most 2,000 UTF-8 bytes of message text;
+the full messages stay in Arke. Intermediate messages in a burst are counted rather
+than sent individually.
+
+Notifications are best-effort: there is one worker and at most 128 active topic slots
+per bus, excess new topics are skipped while full, failed sends are not retried, and
+unsent summaries are discarded on shutdown. This bounds traffic and memory even when
+ntfy is slow or unavailable. No notification state is replayed after a restart.
+The HTTP timeout limits network inactivity, not total request duration. A server that
+continually trickles response headers can stall notification delivery until that request
+ends or Arke restarts; bus messages continue normally.
+
+Arke currently publishes without an ntfy token. Topic access is controlled by your ntfy
+server; Arke's chat permissions do not carry over to ntfy subscriptions. On an open ntfy
+server, anyone who knows a topic name can read its notifications.
 
 ## Limits
 

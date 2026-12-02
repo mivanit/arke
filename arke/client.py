@@ -104,8 +104,14 @@ import subprocess
 import time
 from pathlib import Path
 
-import roster
-import settings
+if __package__:
+    from . import roster
+else:
+    import roster
+if __package__:
+    from . import settings
+else:
+    import settings
 
 try:
     SETTINGS: dict[str, Any] = settings.load()
@@ -472,10 +478,25 @@ def printable(s: str) -> str:
     )
 
 
+def message_sender(message: dict[str, Any]) -> str:
+    """Keep the reply destination while identifying a named human speaker."""
+    sender = message["from"]
+    if sender == "human" and message.get("author"):
+        return (
+            sender
+            + " ("
+            + printable(
+                json.dumps(message["author"], ensure_ascii=False, sort_keys=True)
+            )
+            + ")"
+        )
+    return sender
+
+
 def fmt(msgs: list[dict[str, Any]]) -> str:
     """Continuation lines are indented, as in hook mail, so a body can't pass for another message."""
     return "\n".join(
-        f"[#{m['id']} {time.strftime('%H:%M', time.localtime(m['ts']))} {m['from']} -> "
+        f"[#{m['id']} {time.strftime('%H:%M', time.localtime(m['ts']))} {message_sender(m)} -> "
         f"{', '.join(t['name'] for t in m['to'])}{' (board)' if m['mode'] == 'board' else ''}] "
         + printable("\n    ".join(m["text"].splitlines()))
         for m in msgs
@@ -1072,7 +1093,10 @@ def main() -> None:
                 )
                 native_hook: list[dict[str, Any]] = []
                 if kind == "claude":
-                    import native
+                    if __package__:
+                        from . import native
+                    else:
+                        import native
 
                     if native.supported():
                         native_hook = [
@@ -1138,7 +1162,10 @@ def main() -> None:
             case ["hook", kind] if kind in HARNESSES:
                 run_hook(kind)
             case ["listen", "claude"]:
-                import native
+                if __package__:
+                    from . import native
+                else:
+                    import native
 
                 raise SystemExit(native.listen())
             case ["who", *who_args]:
