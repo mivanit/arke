@@ -91,13 +91,14 @@ export class ArkeChat extends HTMLElement {
         <div class="compose-footnote"><span id="send-hint">Messages run in order.</span><span class="keyboard-hint">Ctrl / ⌘ + Enter to send</span></div>
       </form>
     </section><dialog id="detail" aria-label="Full output"><button id="close-detail">Close</button><pre id="detail-text"></pre></dialog>`;
-    this.generation = 0; this.historyGeneration = 0;
+    this.generation = 0; this.historyGeneration = 0; this.draftRevision = 0;
     this.$ = id => this.shadowRoot.getElementById(id);
     this.$('compose').onsubmit = e => { e.preventDefault(); this.send(); };
     this.$('message').onkeydown = e => {
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); this.send(); }
     };
-    this.$('message').oninput = () => this.resizeComposer();
+    this.$('message').oninput = () => { this.draftRevision++; this.resizeComposer(); };
+    this.$('interrupt').onchange = () => { this.draftRevision++; };
     this.$('stop-retrying').onclick = () => this.stopRetrying();
     this.$('resume').onclick = () => this.lifecycle('resume');
     this.$('stop').onclick = () => this.lifecycle('stop', 'after_turn');
@@ -109,7 +110,7 @@ export class ArkeChat extends HTMLElement {
   }
 
   async open({ id, request, owner = false, viewer = null, preserveDraft = false }) {
-    const draft = preserveDraft && id === this.id && viewer?.id === this.viewer?.id ? { text: this.$('message').value, interrupt: this.$('interrupt').checked, pending: this.pending } : null;
+    const draft = preserveDraft && id === this.id && viewer?.id === this.viewer?.id ? { text: this.$('message').value, interrupt: this.$('interrupt').checked, pending: this.pending, pendingDraftRevision: this.pendingDraftRevision } : null;
     this.disconnect();
     this.sending = false; this.controlling = false;
     this.id = id; this.request = request; this.owner = owner; this.viewer = viewer; this.snapshot = null; this.snapshotHistorySeen = false; this.history = new Map();
@@ -124,6 +125,7 @@ export class ArkeChat extends HTMLElement {
     this.$('interrupt').checked = false; this.$('interrupt').disabled = true;
     try { this.pending = id ? JSON.parse(sessionStorage.getItem(this.pendingKey(id)) || 'null') : null; } catch { this.pending = null; }
     if (draft) this.pending = draft.pending;
+    this.pendingDraftRevision = draft ? draft.pendingDraftRevision : this.draftRevision;
     if (this.pending) { this.$('message').value = this.pending.text; this.$('send').textContent = 'Retry same message'; }
     else this.$('send').textContent = 'Send';
     this.renderRetryRecovery();
@@ -226,16 +228,18 @@ export class ArkeChat extends HTMLElement {
       const text = this.$('message').value;
       if (!text.trim()) return;
       this.pending = { request_id: uuid(), text, interrupt: this.$('interrupt').checked, target: this.snapshot?.active || null };
+      this.pendingDraftRevision = this.draftRevision;
       try { sessionStorage.setItem(this.pendingKey(this.id), JSON.stringify(this.pending)); } catch { /* memory-only */ }
     }
     this.sending = true; this.renderControls();
     const pendingKey = this.pendingKey(this.id), pending = this.pending, generation = this.generation, request = this.request, path = this.path('/messages');
+    const draftRevision = this.pendingDraftRevision;
     try {
       await request(path, { method: 'POST', body: JSON.stringify(pending) });
       this.clearStoredPending(pendingKey, pending);
       if (generation !== this.generation) return;
       this.pending = null;
-      if (this.$('message').value === pending.text) { this.$('message').value = ''; this.$('interrupt').checked = false; }
+      if (this.draftRevision === draftRevision && this.$('message').value === pending.text) { this.$('message').value = ''; this.$('interrupt').checked = false; }
       this.resizeComposer();
       this.$('send').textContent = 'Send'; this.$('error').textContent = this.snapshot?.error || '';
     } catch (error) {

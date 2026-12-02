@@ -52,12 +52,17 @@ async function load(preferred, supplied, reconnect = false) {
   });
   if (generation !== loading) return;
   const candidate = preferred || selected || decodeURIComponent(location.hash.slice(1));
+  let unavailable = false;
   if (candidate && !next.conversations.some(c => c.id === candidate) && (next.role === 'owner' || next.permissions?.['arke.agent.archive'])) {
     try {
       const row = await reading('/api/conversations/' + encodeURIComponent(candidate));
       if (generation !== loading) return;
       next.conversations.push(row);
-    } catch (error) { if (generation !== loading) return; if (error.status !== 404) throw error; }
+    } catch (error) {
+      if (generation !== loading) return;
+      if (error.status !== 403 && error.status !== 404) throw error;
+      unavailable = true;
+    }
   }
   if (generation !== loading) return;
   const identityChanged = info?.user?.id !== next.user?.id;
@@ -80,7 +85,7 @@ async function load(preferred, supplied, reconnect = false) {
   $('project-toggle').hidden = !info.projects;
   if (!info.projects) clearProjects();
   else if (!room.hidden) room.open({ request, enabled: true, user: info.user, canSend: can('arke.project.send') });
-  $('login').hidden = true; $('workspace').hidden = false; $('lock').hidden = false; $('error').textContent = '';
+  $('login').hidden = true; $('workspace').hidden = false; $('lock').hidden = false; $('error').textContent = unavailable ? 'Conversation unavailable.' : '';
   select(info.conversations.some(c => c.id === candidate) ? candidate : info.shared || info.conversations[0]?.id, reconnect);
   if (!room.hidden) { chat.hidden = true; $('no-conversation').hidden = true; }
   controls();

@@ -1,7 +1,7 @@
 // Project chat uses the same bus history as the dashboard. It never registers a person as an agent.
 class ArkeProjects extends HTMLElement {
   constructor() {
-    super(); this.generation = 0;
+    super(); this.generation = 0; this.draftRevision = 0;
     this.attachShadow({ mode: 'open' }).innerHTML = `
       <style>
         :host { display:block; min-width:0; height:100%; font:inherit; color:inherit; }
@@ -28,6 +28,7 @@ class ArkeProjects extends HTMLElement {
     this.$('earlier').onclick = () => this.readEarlier();
     this.$('latest').onclick = () => this.latest();
     this.$('stop-retrying').onclick = () => this.stopRetrying();
+    this.$('text').oninput = () => { this.draftRevision++; };
     this.shadowRoot.querySelector('form').onsubmit = e => { e.preventDefault(); this.send(); };
   }
   $(id) { return this.shadowRoot.getElementById(id); }
@@ -85,6 +86,7 @@ class ArkeProjects extends HTMLElement {
     this.messages = new Map(); this.cursor = null; this.browsing = false; this.sending = false;
     this.$('latest').hidden = true; this.$('feed').replaceChildren(); this.$('error').textContent = ''; this.$('earlier').hidden = true;
     try { this.pending = JSON.parse(sessionStorage.getItem(this.storageKey()) || 'null'); } catch { this.pending = null; }
+    this.pendingDraftRevision = this.draftRevision;
     this.$('text').value = this.pending?.text || '';
     this.$('send').textContent = this.pending ? 'Retry same message' : 'Send';
     this.controls();
@@ -177,15 +179,17 @@ class ArkeProjects extends HTMLElement {
       const text = this.$('text').value;
       if (!text.trim()) return;
       this.pending = { project: this.project, text, request_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('') };
+      this.pendingDraftRevision = this.draftRevision;
       try { sessionStorage.setItem(this.storageKey(), JSON.stringify(this.pending)); } catch { /* memory only */ }
     }
     const generation = this.generation, key = this.storageKey(), pending = this.pending, request = this.request;
+    const draftRevision = this.pendingDraftRevision;
     this.sending = true; this.controls();
     try {
       await request('/api/project-messages', { method: 'POST', body: JSON.stringify(pending) });
       this.clearStoredPending(key, pending);
       if (generation !== this.generation) return;
-      this.pending = null; if (this.$('text').value === pending.text) this.$('text').value = '';
+      this.pending = null; if (this.draftRevision === draftRevision && this.$('text').value === pending.text) this.$('text').value = '';
       this.$('send').textContent = 'Send'; this.$('error').textContent = '';
       if (this.browsing) this.latest(); else this.pollSoon();
     } catch (error) {

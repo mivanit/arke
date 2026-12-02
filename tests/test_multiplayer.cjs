@@ -285,6 +285,86 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
       assert.deepEqual(result, { blocked: true, isolated: true, safe: true, twoRequests: true, cleared: true }, tag + ': fails=' + fails);
     }
 
+    // A successful old submission must not erase a new draft with identical text.
+    for (const tag of ['arke-chat', 'arke-projects']) {
+      const scenarios = ['unchanged', 'in-flight', 'retry', 'refresh-retry', 'unchanged-retry'];
+      if (tag === 'arke-chat') scenarios.push('interrupt');
+      for (const scenario of scenarios) {
+        await page.evaluate(async tag => {
+          const component = document.createElement(tag); component.id = 'draft-test'; document.body.append(component);
+          const sent = [], chat = tag === 'arke-chat';
+          component.pollSoon = () => {};
+          component.follow = () => component.render({ id: 'draft-test', name: 'Agent', state: 'running', active: 'turn-one', queue: [], history: [], approvals: [], abilities: { send: true, interrupt: true }, controls: {} });
+          const request = async (path, options) => {
+            if (!options?.body) return { can_send: true, projects: [{ path: '/draft-test' }] };
+            sent.push(JSON.parse(options.body));
+            return new Promise((resolve, reject) => { window.draftTest.resolve = resolve; window.draftTest.reject = reject; });
+          };
+          const options = chat ? { id: 'draft-test', request, viewer: { id: 'draft-user' }, preserveDraft: true }
+            : { request, enabled: true, user: { id: 'draft-user' }, canSend: true };
+          window.draftTest = { component, sent, options };
+          await component.open(options);
+        }, tag);
+        const input = page.locator('#draft-test #' + (tag === 'arke-chat' ? 'message' : 'text'));
+        await input.fill('yes'); await page.locator('#draft-test #send').click();
+        await page.waitForFunction(() => window.draftTest.component.sending);
+        if (scenario.endsWith('retry')) {
+          await page.evaluate(() => window.draftTest.reject(new TypeError('lost response')));
+          await page.waitForFunction(() => !window.draftTest.component.sending);
+        }
+        const edited = ['in-flight', 'retry', 'refresh-retry'].includes(scenario);
+        if (edited) { await input.fill(''); await input.fill('yes'); }
+        if (scenario === 'interrupt') await page.locator('#draft-test #interrupt').check();
+        if (scenario === 'refresh-retry') await page.evaluate(() => window.draftTest.component.open(window.draftTest.options));
+        if (scenario.endsWith('retry')) {
+          await page.locator('#draft-test #send').click();
+          await page.waitForFunction(() => window.draftTest.component.sending);
+        }
+        await page.evaluate(() => window.draftTest.resolve({}));
+        await page.waitForFunction(() => !window.draftTest.component.sending && !window.draftTest.component.pending);
+        assert.equal(await input.inputValue(), edited || scenario === 'interrupt' ? 'yes' : '', tag + ': ' + scenario);
+        const sent = await page.evaluate(() => window.draftTest.sent);
+        if (scenario.endsWith('retry')) { assert.equal(sent.length, 2); assert.deepEqual(sent[0], sent[1]); }
+        if (scenario === 'interrupt') assert.equal(await page.locator('#draft-test #interrupt').isChecked(), true);
+        await page.evaluate(() => { window.draftTest.component.remove(); delete window.draftTest; });
+      }
+    }
+
+    // Optional inaccessible/deleted links must not turn a valid login into a failure.
+    for (const [status, hasShared] of [[403, true], [404, true], [403, false], [401, true], [503, true], [200, true]]) {
+      const linked = await browser.newPage();
+      linked.on('pageerror', error => errors.push(error.message));
+      await linked.route('http://links.test/**', async route => {
+        const url = new URL(route.request().url());
+        const row = id => ({ ...base, id, controls: {}, abilities: { send: true } });
+        if (url.pathname === '/api/conversations') return route.fulfill({ json: {
+          role: 'user', user: { id: 'operator', name: 'Operator' }, permissions: { 'arke.agent.archive': true },
+          conversations: hasShared ? [row('shared')] : [], profiles: [], shared: null, title: 'Team', dashboard: false, projects: false,
+        } });
+        if (url.pathname === '/api/conversations/private') return route.fulfill({ status, json: status === 200 ? row('private') : { detail: 'lookup failed: ' + status } });
+        if (url.pathname.endsWith('/events')) return route.fulfill({ contentType: 'text/event-stream', body: 'event: snapshot\ndata: ' + JSON.stringify(row(url.pathname.split('/')[3])) + '\n\n' });
+        const file = /\.(js|css)$/.test(url.pathname) ? path.basename(url.pathname) : 'chat.html';
+        return route.fulfill({ contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html', body: fs.readFileSync(path.join(__dirname, '../web', file), 'utf8') });
+      });
+      await linked.goto('http://links.test/chat#private');
+      await linked.locator('#key').fill('operator'); await linked.locator('#login button').click();
+      if (status === 401 || status === 503) {
+        await linked.locator('#error').filter({ hasText: 'lookup failed: ' + status }).waitFor();
+        assert.equal(await linked.locator('#login').isVisible(), true);
+        assert.equal(await linked.locator('#workspace').isVisible(), false);
+      } else {
+        await linked.locator('#workspace').waitFor();
+        assert.equal(await linked.locator('#login').isVisible(), false);
+        const selected = status === 200 ? 'private' : hasShared ? 'shared' : '';
+        assert.equal(await linked.locator('#select').inputValue(), selected);
+        assert.equal(await linked.evaluate(() => location.hash), selected ? '#' + selected : '');
+        assert.equal(await linked.evaluate(() => document.getElementById('error').textContent), status === 200 ? '' : 'Conversation unavailable.');
+        if (selected) await linked.waitForFunction(id => document.querySelector('arke-chat').snapshot?.id === id, selected);
+        else assert.equal(await linked.locator('#no-conversation').isVisible(), true);
+      }
+      await linked.close();
+    }
+
     const eventChecks = await page.evaluate(async () => {
       const chat = document.createElement('arke-chat'); document.body.append(chat);
       let stream, revoked = false;
