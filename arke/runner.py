@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 import os
+import shlex
 import signal
 import sys
 import uuid
@@ -71,6 +72,30 @@ class Runner:
         self.sequence = 0
         self.container: str | None = None
         self._closing: asyncio.Task[None] | None = None
+        self._opened = False
+
+    def shell_command(self) -> str | None:
+        """Host-side convenience only; this never executes a browser command."""
+        if (
+            not self._opened
+            or not self.container
+            or self.process is None
+            or self.process.returncode is not None
+            or self.failure is not None
+            or self._closing is not None
+        ):
+            return None
+        return shlex.join(
+            [
+                "docker",
+                "exec",
+                "-it",
+                "--workdir",
+                "/workspace",
+                self.container,
+                "/bin/bash",
+            ]
+        )
 
     def command(self) -> list[str]:
         if self.launch.runner == "local":
@@ -90,6 +115,11 @@ class Runner:
             "--init",
             "--name",
             self.container,
+            *(
+                ["--label", f"dev.arke.conversation={self.context.conversation_id}"]
+                if self.context.conversation_id
+                else []
+            ),
             "--read-only",
             "--tmpfs",
             "/tmp:rw,nosuid,nodev,size=256m",
@@ -230,7 +260,9 @@ class Runner:
 
     async def open(self, native_id: str | None) -> str | None:
         try:
-            return await self._open(native_id)
+            result = await self._open(native_id)
+            self._opened = True
+            return result
         except FileNotFoundError:
             raise ExecutionFailure(
                 "Worker executable is missing; check Python/Docker installation and the service PATH."

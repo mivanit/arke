@@ -8,15 +8,23 @@ const chat = document.querySelector('arke-chat');
 const room = document.querySelector('arke-projects');
 const can = node => info?.role === 'owner' || !!info?.permissions?.[node];
 function closeSidebar() { document.body.removeAttribute('data-sidebar-open'); $('sidebar-toggle').setAttribute('aria-expanded', 'false'); }
+const executionName = runner => runner === 'container' ? 'Container' : runner === 'local' ? 'Host' : 'Execution';
+function workspacePeers(cwd, excluding) {
+  return (info?.conversations || []).filter(c => c.id !== excluding && !c.archived && c.cwd === cwd).map(c => c.name);
+}
 function profileDescription() {
   const profile = info?.profiles.find(p => p.id === $('profiles').value);
-  $('profile-description').textContent = profile ? `Workspace: ${profile.cwd}. Agents in this workspace share files.` : 'A new conversation in the selected workspace.';
+  const peers = profile ? workspacePeers(profile.cwd) : [];
+  $('profile-description').textContent = profile ? `${executionName(profile.runner)} · Workspace: ${profile.cwd}. Edits and commits affect this checkout directly.${peers.length ? ' Other listed agents sharing it: ' + peers.join(', ') + '. They can work at the same time; coordinate changes.' : ''}` : 'A new conversation in the selected workspace.';
 }
 function controls(snapshot = chat.snapshot) {
   const owner = info?.role === 'owner', operator = can('arke.agent.archive');
   $('lifecycle').hidden = !operator;
   $('unlock-owner').hidden = !info || owner || info.role === 'user';
   $('lock-owner').hidden = !owner;
+  const peers = info && snapshot ? workspacePeers(snapshot.cwd, snapshot.id) : [];
+  $('workspace-peers').hidden = !peers.length;
+  $('workspace-peers').textContent = peers.length ? 'Other listed agents sharing this checkout: ' + peers.join(', ') + '. Concurrent work is allowed; coordinate edits and Git operations. Refresh agents to update this list.' : '';
   for (const action of ['archive', 'restore']) {
     const control = snapshot?.controls?.[action];
     $(action).hidden = !operator || (action === 'archive' ? !!snapshot?.archived : !snapshot?.archived);
@@ -77,7 +85,7 @@ async function load(preferred, supplied, reconnect = false) {
   const sharedProfile = info.conversations.find(c => c.id === info.shared)?.profile;
   const profiles = info.profiles.filter(p => p.id !== sharedProfile);
   const previousProfile = $('profiles').value;
-  $('profiles').replaceChildren(...profiles.map(p => new Option(`${p.id} · ${p.harness}`, p.id)));
+  $('profiles').replaceChildren(...profiles.map(p => new Option(`${p.id} · ${p.harness} · ${executionName(p.runner)}`, p.id)));
   if (profiles.some(p => p.id === previousProfile)) $('profiles').value = previousProfile;
   profileDescription();
   $('create').hidden = !can('arke.agent.create') || !profiles.length;

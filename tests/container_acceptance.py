@@ -29,7 +29,9 @@ PROBE = r"""
 import json
 import os
 import pathlib
+import subprocess
 import sys
+import zipfile
 
 settings = json.loads(sys.argv[1])
 checks = []
@@ -80,6 +82,31 @@ except OSError:
     checks.append("image filesystem is read-only")
 else:
     raise RuntimeError("isolation check failed: image filesystem accepted a write")
+
+# Exercise normal development tools under the actual runtime environment. This
+# locally constructed wheel contains only our fixture; no network or keys needed.
+def run(*args):
+    result = subprocess.run(args, cwd=workspace, capture_output=True, text=True, timeout=20)
+    if result.returncode:
+        raise RuntimeError("development fixture failed: " + result.stderr.strip())
+    return result.stdout
+
+wheel = workspace / "arke_probe-0.0.0-py3-none-any.whl"
+with zipfile.ZipFile(wheel, "w") as archive:
+    archive.writestr("arke_probe.py", "value = 42\n")
+    archive.writestr("arke_probe-0.0.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: arke-probe\nVersion: 0.0.0\n")
+    archive.writestr("arke_probe-0.0.0.dist-info/WHEEL", "Wheel-Version: 1.0\nGenerator: arke-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+    archive.writestr("arke_probe-0.0.0.dist-info/RECORD", "")
+run("uv", "venv", "--offline", "--python", "/usr/local/bin/python", "/workspace/.venv")
+run("uv", "pip", "install", "--offline", "--python", "/workspace/.venv/bin/python", str(wheel))
+require(run("/workspace/.venv/bin/python", "-c", "import arke_probe; print(arke_probe.value)").strip() == "42",
+        "workspace dependencies install and execute offline")
+run("git", "init", "-q")
+run("git", "config", "--global", "user.name", "Arke fixture")
+run("git", "config", "--global", "user.email", "arke-fixture@example.invalid")
+run("git", "add", "input.txt", "output.txt")
+run("git", "commit", "-m", "Container development fixture")
+require(run("git", "show", "HEAD:output.txt") == "worker output", "agent can stage and commit workspace changes")
 print(json.dumps({"checks": checks}))
 """
 
@@ -150,6 +177,30 @@ def check(image: str, fixtures_dir: Path) -> None:
                 raise RuntimeError(
                     "worker did not write to the selected host workspace"
                 )
+            # A new container must see both the commit and installed environment.
+            resumed = subprocess.run(
+                command[:-3]
+                + [
+                    "-c",
+                    (
+                        "import subprocess; "
+                        "assert subprocess.check_output(['git', 'show', 'HEAD:output.txt']).decode() == 'worker output'; "
+                        "subprocess.run(['/workspace/.venv/bin/python', '-c', 'import arke_probe; assert arke_probe.value == 42'], check=True)"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if resumed.returncode:
+                raise RuntimeError(
+                    "workspace did not survive container replacement: "
+                    + resumed.stderr.strip()
+                )
+            report["checks"].append(
+                "commit and environment survive container replacement"
+            )
             print(
                 f"Passed {len(report['checks'])} container boundary checks using {image}."
             )

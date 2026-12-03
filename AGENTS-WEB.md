@@ -473,6 +473,58 @@ limits, and only the selected workspace/native-home mounts. Worker images must b
 locally or otherwise installed first: launch does not pull an image automatically. The worker
 has no Docker socket. The selected directories must be writable by the host service's UID/GID.
 
+### Work on an existing repository
+
+Set a container profile's `cwd` to the absolute checkout path, for example
+`/home/miv/projects/foobar`. It appears as `/workspace` inside the worker. This is
+the real checkout, including `.git`: edits, staging, commits, and Git configuration
+changes persist on the host. Separate agents using that checkout share files and
+can run concurrently. Coordinate edits and Git operations; the UI lists other
+visible, unarchived agents using the same workspace. Refresh the agent list to
+update it. No worktrees or copies are created.
+
+Configure a commit identity in the dedicated native home, replacing the example
+name/email and home path below. This does not mount your normal Git settings, SSH
+keys, or signing keys:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" \
+  --env HOME=/home/agent \
+  --mount "type=bind,src=$PWD/.local/home-native,dst=/home/agent" \
+  --entrypoint git arke-agent:local config --global user.name "Arke agent"
+docker run --rm --user "$(id -u):$(id -g)" \
+  --env HOME=/home/agent \
+  --mount "type=bind,src=$PWD/.local/home-native,dst=/home/agent" \
+  --entrypoint git arke-agent:local config --global user.email "agent@example.com"
+```
+
+Check repository-local signing requirements, hooks, and external Git paths before
+using an existing checkout. Host virtual environments may also need rebuilding
+for the container's Python and filesystem paths. Install dependencies into a
+workspace environment; uv's runtime cache lives in the writable agent home.
+
+Host Git credentials and SSH-agent sockets are not supplied. This prevents ordinary
+authenticated pushes that rely on them, but it is not a push prohibition: credentials
+inside either mounted directory are still accessible, and networking is enabled.
+Add a no-push instruction to the profile. Writable `.git` also means changes to hooks
+and configuration can affect later Git commands run on the host.
+
+The profile picker and conversation header show **Container** or **Host**. Configure
+separate profiles to offer both; shared profiles still require containers, and an
+existing conversation cannot switch its saved execution binding.
+
+Owners and users with `arke.agent.shell` can expand **Execution details** and copy
+a shell command. Run it on the machine hosting Arke with Docker access. This opens
+an ordinary shell beside the agent, sharing its workspace; it does not grant Docker
+access through the browser. A worker starts with its first turn and remains available
+while idle. Stopping execution removes the container and ends shells inside it;
+the checkout and dedicated home persist. Container labels include
+`dev.arke.conversation` for identification using Docker tools.
+
+The credential-free deployment CI also installs a locally generated fixture package,
+edits/stages/commits files, and verifies the environment and commit survive container
+replacement. It uses the production restrictions with networking disabled.
+
 `compose.agent.yml` is a **Claude-only, owner-only** example that contains the whole service and its
 native CLI together. For Codex, use the host-supervisor/container-worker deployment above:
 Arke applies Codex's external sandbox policy only to workers it starts in restricted

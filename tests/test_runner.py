@@ -51,7 +51,11 @@ def test_runner_derives_sandbox_context_from_execution(
 
     class CaptureRunner(Runner):
         def command(self) -> list[str]:
-            super().command()  # Real validation and container/local selection.
+            command = (
+                super().command()
+            )  # Real validation and container/local selection.
+            if container:
+                assert "dev.arke.conversation=conversation-fixture" in command
             return [
                 sys.executable,
                 "-c",
@@ -76,10 +80,20 @@ for line in sys.stdin:
                 workspace,
                 runner="container" if container else "local",
                 native_home=home if container else None,
-            )
+            ),
+            ExecutionContext(conversation_id="conversation-fixture"),
         )
         try:
+            assert runner.shell_command() is None
             await runner.open(None)
+            shell = runner.shell_command()
+            if container:
+                assert (
+                    shell
+                    == f"docker exec -it --workdir /workspace {runner.container} /bin/bash"
+                )
+            else:
+                assert shell is None
             request = json.loads(capture.read_text())
             assert request["external_sandbox"] is container
             assert "external_sandbox" not in request["launch"]
@@ -87,6 +101,7 @@ for line in sys.stdin:
             # This test substitutes a local protocol recorder for Docker.
             runner.container = None
             await runner.close()
+            assert runner.shell_command() is None
 
     asyncio.run(scenario())
 

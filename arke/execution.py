@@ -14,6 +14,7 @@ from typing import Any
 
 @dataclass
 class ExecutionContext:
+    conversation_id: str | None = None
     bus_call: Callable[[str, dict[str, Any]], Any] | None = field(
         default=None, repr=False
     )

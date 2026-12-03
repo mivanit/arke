@@ -626,9 +626,8 @@ class Conversations:
 
     def snapshot(self, cid: str, history_limit: int = 100) -> dict[str, Any]:
         row = self._row(cid)
-        # Native references and launch arguments never cross the browser API.
+        # Native references and private storage never cross the browser API.
         row.pop("native_id")
-        row.pop("runner")
         row.pop("native_home")
         row.pop("native_roots")
         rt = self._rt(cid)
@@ -645,6 +644,9 @@ class Conversations:
             ).fetchone()
             is not None,
             "profile_available": launch is not None,
+            "shell_command": rt.adapter.shell_command()
+            if isinstance(rt.adapter, Runner) and not rt.stopping and not rt.retire
+            else None,
             "active": rt.active,
             "stopping": rt.stopping,
             "interrupting": rt.interrupting,
@@ -1202,7 +1204,9 @@ class Conversations:
                 self._change(cid, state="starting", error="")
                 launch = self._launch(row)
                 if rt.adapter is None:
-                    context = ExecutionContext(on_failure=rt.wake.set)
+                    context = ExecutionContext(
+                        conversation_id=cid, on_failure=rt.wake.set
+                    )
                     rt.context = context
                     prepared = self.prepare_launch(cid, launch, context)
                     launch = (

@@ -364,6 +364,8 @@ def create_app(
 
     def presented(row: dict[str, Any], access: str | Principal) -> dict[str, Any]:
         dashboard = app.state.dashboard
+        if not permits(access, "arke.agent.shell"):
+            row.pop("shell_command", None)
         row["synchronizing"] = bool(dashboard and row["id"] in dashboard.pending)
         for action in row["controls"]:
             permission = "arke.agent." + (
@@ -387,6 +389,7 @@ def create_app(
             "interrupt": access == "chat" or permits(access, "arke.agent.interrupt"),
             "queue": permits(access, "arke.agent.queue"),
             "approve": permits(access, "arke.agent.approve"),
+            "shell": permits(access, "arke.agent.shell"),
         }
         return row
 
@@ -427,7 +430,12 @@ def create_app(
             and permits(access, "arke.chat.private"),
             "projects": config.dashboard and permits(access, "arke.project.read"),
             "profiles": [
-                {"id": name, "harness": p.harness, "cwd": str(p.cwd)}
+                {
+                    "id": name,
+                    "harness": p.harness,
+                    "cwd": str(p.cwd),
+                    "runner": p.runner,
+                }
                 for name, p in config.profiles.items()
                 if name in config.shared_profiles
                 or permits(access, "arke.chat.private")
