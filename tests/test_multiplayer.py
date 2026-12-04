@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -16,7 +16,9 @@ from starlette.requests import Request
 from starlette.routing import Route
 
 from arke.access import Access, Principal, validate_rules
-from arke.harnesses import Launch
+from arke.execution import ExecutionContext
+from arke.harnesses import Event, Launch
+from arke.runner import Runner
 from arke.sessions import Conversations
 from arke.webapp import create_app
 from arke.webconfig import load
@@ -26,6 +28,83 @@ from tests.test_sessions import FakeAdapter, until
 
 def headers(token: str) -> dict[str, str]:
     return {"Authorization": "Bearer " + token}
+
+
+def test_shared_checkout_concurrency_and_shell_visibility(tmp_path: Path) -> None:
+    class InspectableAdapter(Runner):
+        def __init__(
+            self, launch: Launch, context: ExecutionContext | None = None
+        ) -> None:
+            super().__init__(launch, context)
+            self.fake = FakeAdapter(launch, context)
+
+        async def open(self, native_id: str | None) -> str:
+            return await self.fake.open(native_id)
+
+        async def run(self, text: str) -> AsyncIterator[Event]:
+            async for event in self.fake.run(text):
+                yield event
+
+        async def interrupt(self) -> None:
+            await self.fake.interrupt()
+
+        async def close(self) -> None:
+            await self.fake.close()
+
+        def shell_command(self) -> str | None:
+            return "docker exec -it --workdir /workspace arke-worker-fixture /bin/bash"
+
+    settings = named(tmp_path)
+    store, users = accounts(settings.state)
+    app = create_app(settings, InspectableAdapter)
+    try:
+        with TestClient(app) as client:
+            ids = [
+                client.post(
+                    "/api/conversations",
+                    headers=users["carol"],
+                    json={"profile": "code", "name": name},
+                ).json()["id"]
+                for name in ("First", "Second")
+            ]
+            listing = client.get("/api/conversations", headers=users["carol"]).json()
+            assert listing["profiles"][0]["runner"] == "container"
+            assert len({row["cwd"] for row in listing["conversations"]}) == 1
+            for cid in ids:
+                assert (
+                    client.post(
+                        f"/api/conversations/{cid}/messages",
+                        headers=users["bob"],
+                        json={"text": "work", "request_id": "first"},
+                    ).status_code
+                    == 200
+                )
+            manager = app.state.conversations
+            assert client.portal is not None
+            client.portal.call(
+                until,
+                lambda: all(manager._rt(cid).started for cid in ids),
+            )
+            for cid in ids:
+                assert (
+                    client.portal.call(
+                        lambda cid=cid: manager._rt(cid).context.conversation_id
+                    )
+                    == cid
+                )
+                path = f"/api/conversations/{cid}"
+                operator = client.get(path, headers=users["carol"]).json()
+                assert operator["shell_command"].startswith("docker exec")
+                assert operator["abilities"]["shell"]
+                member = client.get(path, headers=users["bob"]).json()
+                assert member["runner"] == "container"
+                assert "shell_command" not in member
+                assert not member["abilities"]["shell"]
+            store.set_groups("carol", ["member"])
+            listing = client.get("/api/conversations", headers=users["carol"]).json()
+            assert all("shell_command" not in row for row in listing["conversations"])
+    finally:
+        store.close()
 
 
 def accounts(path: Path) -> tuple[Access, dict[str, dict[str, str]]]:

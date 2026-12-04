@@ -25,6 +25,10 @@ export class ArkeChat extends HTMLElement {
       .title-row { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; } .identity { min-width:0; }
       #cwd { display:block; margin-top:4px; font-size:11px; color:var(--chat-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:55vw; }
       .execution-controls { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+      #execution { padding:10px 26px; border-bottom:1px solid var(--chat-line); font-size:12px; color:var(--chat-muted); flex:none; max-height:35vh; overflow:auto; }
+      #execution summary { cursor:pointer; } #execution p { margin:8px 0; }
+      #shell-command { display:block; width:100%; margin:6px 0; padding:8px; font-family:monospace; background:var(--chat-soft); border:1px solid var(--chat-line); border-radius:6px; }
+      #shell-feedback { margin-left:8px; }
       #resume { background:var(--chat-accent); border-color:var(--chat-accent); color:var(--chat-surface); }
       #stop-now { color:light-dark(#9f3b32,#ffb4ab); }
       #status { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--chat-muted); margin-top:12px; }
@@ -79,6 +83,7 @@ export class ArkeChat extends HTMLElement {
     </style>
     <section class="conversation" aria-label="Agent conversation">
       <div class="conversation-header"><div class="title-row"><div class="identity"><h2 id="name"></h2><small id="cwd"></small></div><div class="execution-controls"><button type="button" id="stop" hidden>Stop after this turn</button><button type="button" id="stop-now" hidden>Stop now</button><button type="button" id="resume" hidden>Resume queue</button></div></div><p id="status" aria-live="polite"></p></div>
+      <details id="execution" hidden><summary>Execution details</summary><p id="execution-description"></p><p id="shell-hint"></p><label id="shell-label" hidden>Run on the Arke server <input id="shell-command" readonly></label><button id="copy-shell" type="button" hidden>Copy shell command</button><span id="shell-feedback" role="status"></span></details>
       <p id="error" role="alert"></p>
       <div class="thread"><div class="history-navigation"><button id="earlier" hidden>Earlier messages</button><button id="latest" hidden>Latest messages</button></div>
         <div id="empty" hidden><strong>What would you like to work on?</strong><p>Give your agent a task, ask a question, or pick up where you left off.</p></div>
@@ -100,6 +105,19 @@ export class ArkeChat extends HTMLElement {
     this.$('message').oninput = () => { this.draftRevision++; this.resizeComposer(); };
     this.$('interrupt').onchange = () => { this.draftRevision++; };
     this.$('stop-retrying').onclick = () => this.stopRetrying();
+    this.$('copy-shell').onclick = async () => {
+      const command = this.$('shell-command').value, generation = this.generation;
+      if (!command) return;
+      try {
+        await navigator.clipboard.writeText(command);
+        if (generation === this.generation && command === this.$('shell-command').value) this.$('shell-feedback').textContent = 'Copied';
+      } catch {
+        if (generation === this.generation && command === this.$('shell-command').value) {
+          this.$('shell-command').focus(); this.$('shell-command').select();
+          this.$('shell-feedback').textContent = 'Select and copy the command. Clipboard access is unavailable.';
+        }
+      }
+    };
     this.$('resume').onclick = () => this.lifecycle('resume');
     this.$('stop').onclick = () => this.lifecycle('stop', 'after_turn');
     this.$('stop-now').onclick = () => this.lifecycle('stop', 'now');
@@ -119,6 +137,10 @@ export class ArkeChat extends HTMLElement {
     this.historyGeneration++; this.hasEarlier = false; this.loadingEarlier = false;
     for (const name of ['history', 'queue', 'approvals']) this.$(name).replaceChildren();
     for (const name of ['name', 'cwd', 'status', 'preview']) this.$(name).textContent = '';
+    this.$('execution').hidden = true; this.$('execution').open = false;
+    this.$('shell-command').value = ''; this.$('shell-feedback').textContent = '';
+    this.$('execution-description').textContent = ''; this.$('shell-hint').textContent = '';
+    this.$('shell-label').hidden = true; this.$('copy-shell').hidden = true;
     this.$('message').disabled = false; this.$('stop').hidden = true; this.$('stop-now').hidden = true;
     this.$('send').disabled = true; this.$('earlier').hidden = true; this.$('earlier').disabled = false; this.$('latest').hidden = true; this.$('resume').hidden = true;
     this.approvalsSignature = ''; this.$('error').textContent = ''; this.$('message').value = '';
@@ -297,8 +319,17 @@ export class ArkeChat extends HTMLElement {
     const previous = this.snapshot;
     this.snapshot = { ...snapshot, history: this.snapshot?.history || [] };
     this.$('name').textContent = snapshot.name;
-    this.$('cwd').textContent = `${snapshot.harness} · ${snapshot.cwd}`;
+    const execution = snapshot.runner === 'container' ? 'Container' : snapshot.runner === 'local' ? 'Host' : '';
+    this.$('cwd').textContent = [snapshot.harness, execution, snapshot.cwd].filter(Boolean).join(' · ');
     this.$('cwd').title = `Workspace: ${snapshot.cwd}. Agents in this workspace share files.`;
+    this.$('execution').hidden = !execution;
+    this.$('execution-description').textContent = snapshot.runner === 'container' ? 'Edits and commits affect the real checkout. This container also has a dedicated agent home and network access. Host Git credentials are not provided; credentials already in the mounted directories remain accessible. Push is not blocked.' : 'This agent runs on the Arke host, with the native agent’s permissions. Edits and commits affect the real checkout.';
+    const shellAllowed = snapshot.abilities?.shell ?? this.owner;
+    const shell = shellAllowed ? snapshot.shell_command || '' : '';
+    if (shell !== this.$('shell-command').value) this.$('shell-feedback').textContent = '';
+    this.$('shell-command').value = shell;
+    this.$('shell-label').hidden = !shell; this.$('copy-shell').hidden = !shell;
+    this.$('shell-hint').textContent = snapshot.runner === 'container' && shellAllowed ? (shell ? 'Run this command on the Arke server with Docker access. The shell shares files with the agent. Stopping the agent removes its container and ends the shell.' : 'No shell is currently available. The container starts with the first turn, stays available while idle, and is removed when execution stops.') : '';
     this.$('status').textContent = snapshot.archived ? 'Archived · history is read-only' :
       snapshot.stopping ? 'Cleaning up execution; queue paused' :
       snapshot.state === 'interrupting' ? 'Interrupting current turn; queue paused' :

@@ -70,6 +70,7 @@ role hierarchy, inherited group graph, or per-project ACL yet.
 | `arke.agent.stop` | Stop after the current turn |
 | `arke.agent.resume` | Resume paused work |
 | `arke.agent.approve` | Answer native permission/tool approvals |
+| `arke.agent.shell` | View a running container's shell command; executing it still requires Docker access on the Arke host |
 | `arke.agent.archive` | List archived agents, archive, and restore |
 | `arke.agent.queue` | Discard queued work or resolve uncertain delivery |
 | `arke.project.read` | List declared rooms and read their exact-target message feeds |

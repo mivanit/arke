@@ -17,6 +17,7 @@ COPY web ./web
 COPY container.agent.toml ./container.agent.toml
 ENV UV_CACHE_DIR=/app/.local/uv-cache UV_PYTHON_DOWNLOADS=never
 RUN uv sync --locked --all-extras --no-dev
+ENV UV_CACHE_DIR=/home/agent/.cache/uv
 USER agent
 ENV HOME=/home/agent PATH=/app/.venv/bin:/usr/local/bin:/usr/bin:/bin
 EXPOSE 7780

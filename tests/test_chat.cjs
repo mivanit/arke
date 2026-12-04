@@ -37,6 +37,28 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     assert.equal(result.calls.length, 1);
     assert.equal(result.calls[0][1].interrupt, true); assert.equal(result.calls[0][1].target, 'turn-1');
     assert.ok(result.calls[0][1].request_id);
+    const execution = await page.evaluate(async () => {
+      const component = document.querySelector('arke-chat');
+      const snapshot = { ...component.snapshot, runner: 'container', shell_command: 'docker exec -it --workdir /workspace arke-worker-fixture /bin/bash', abilities: { shell: true } };
+      component.render(snapshot);
+      const visible = component.$('cwd').textContent.includes('Container') && !component.$('copy-shell').hidden;
+      const command = component.$('shell-command').value;
+      // Plain HTTP may deny clipboard access: manual selection must still work.
+      await component.$('copy-shell').onclick();
+      const feedback = component.$('shell-feedback').textContent;
+      component.render({ ...snapshot, abilities: { shell: false } });
+      const revoked = component.$('copy-shell').hidden && component.$('shell-command').value === '';
+      component.render({ ...snapshot, shell_command: null });
+      const stopped = component.$('copy-shell').hidden && component.$('shell-hint').textContent.includes('No shell');
+      component.render(snapshot);
+      await component.open({ id: null, request: async () => ({}), owner: false });
+      const cleared = component.$('execution').hidden && component.$('shell-command').value === '';
+      // Restore the test conversation for the remaining interaction checks.
+      await component.open({ id: 'one', request: async () => ({}), owner: true });
+      return { visible, command, feedback, revoked, stopped, cleared };
+    });
+    assert.ok(execution.visible && execution.revoked && execution.stopped && execution.cleared);
+    assert.match(execution.command, /^docker exec/); assert.ok(execution.feedback);
     // A lost HTTP response must retain the same ID and message on retry.
     const retry = await page.evaluate(async () => {
       const component = document.querySelector('arke-chat'), sent = [];
@@ -268,7 +290,7 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     await shell.route('http://shell.test/**', async route => {
       const url = new URL(route.request().url()), parts = url.pathname.split('/');
       let value;
-      if (url.pathname === '/api/conversations') value = { conversations: Object.values(conversations).filter(c => !c.archived || url.searchParams.has('include_archived')), role: 'owner', shared: null, title: 'Agents', profiles: [], dashboard: true };
+      if (url.pathname === '/api/conversations') value = { conversations: Object.values(conversations).filter(c => !c.archived || url.searchParams.has('include_archived')), role: 'owner', shared: null, title: 'Agents', profiles: [{ id: 'sandbox', harness: 'codex', runner: 'container', cwd: '/shared' }, { id: 'host', harness: 'codex', runner: 'local', cwd: '/elsewhere' }], dashboard: true };
       else if (url.pathname.startsWith('/api/conversations/')) {
         const row = conversations[parts[3]];
         if (parts[4] === 'events') return route.fulfill({ contentType: 'text/event-stream', body: 'event: snapshot\ndata: ' + JSON.stringify(row) + '\n\n' });
@@ -294,6 +316,13 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     await shell.locator('#login button').click();
     await shell.waitForFunction(() => document.querySelector('arke-chat').snapshot?.id === 'archived');
     assert.equal(await shell.locator('arke-chat #send').isDisabled(), true);
+    assert.match(await shell.locator('#profiles option').first().textContent(), /Container/);
+    assert.match(await shell.locator('#profile-description').textContent(), /Other listed agents sharing it: one\./);
+    assert.match(await shell.locator('#workspace-peers').textContent(), /one/);
+    await shell.locator('#profiles').selectOption('host');
+    assert.match(await shell.locator('#profile-description').textContent(), /Host.*\/elsewhere/);
+    assert.doesNotMatch(await shell.locator('#profile-description').textContent(), /Other listed agents/);
+    await shell.locator('#profiles').selectOption('sandbox');
     await shell.locator('#select').selectOption('one');
     await shell.waitForFunction(() => document.querySelector('arke-chat').snapshot?.id === 'one');
     await shell.locator('arke-chat #message').fill('preserve this draft');

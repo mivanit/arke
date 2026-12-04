@@ -16,6 +16,7 @@
     <section id="workspace" hidden>
       <aside id="agents" aria-label="Agents"><div class="sidebar-heading"><h2>Your agents</h2><button id="refresh-agents" type="button" title="Refresh the agent list">Refresh agents</button></div><label>Conversation <select id="select"></select></label>
         <p id="parent" hidden></p>
+        <p id="workspace-peers" hidden></p>
         <div id="lifecycle" hidden><label class="check-label"><input type="checkbox" id="show-archived"> Show archived</label><button id="archive" disabled>Archive</button><button id="restore" hidden>Restore</button></div>
         <form id="create" hidden><h2>Start something new</h2><label>Agent name <input name="name" maxlength="100" placeholder="e.g. Research assistant"></label><label>Profile <select name="profile" id="profiles"></select></label>
           <p id="profile-description">A new conversation. Agents in the same workspace share files.</p><button>Create agent</button></form>

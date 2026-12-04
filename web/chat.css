@@ -36,7 +36,7 @@ main { padding: 20px; max-width: 1600px; margin: auto; }
 .check-label { display: flex; align-items: center; gap: 8px; font-weight: 400; }
 #lifecycle .check-label { width: 100%; margin-bottom: 3px; }
 #archive, #restore { font-size: 12px; padding: 5px 9px; }
-#parent { font-size: 12px; color: var(--muted); margin: 14px 0; } #parent button { margin-top: 6px; }
+#parent, #workspace-peers { font-size: 12px; color: var(--muted); margin: 14px 0; overflow-wrap: anywhere; } #parent button { margin-top: 6px; }
 #create { border-top: 1px solid var(--line); padding-top: 20px; margin-top: 24px; }
 #create h2 { font-size: 13px; margin-bottom: 16px; }
 #create label { margin-bottom: 14px; } #create button { width: 100%; margin-top: 4px; }

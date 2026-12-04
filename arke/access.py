@@ -29,6 +29,7 @@ PERMISSIONS = frozenset(
         "arke.agent.stop",
         "arke.agent.resume",
         "arke.agent.approve",
+        "arke.agent.shell",
         "arke.agent.archive",
         "arke.agent.queue",
         "arke.project.read",
