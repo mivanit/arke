@@ -319,10 +319,13 @@ def test_forced_close_stops_native_process_group(
         # A killed grandchild may briefly remain a zombie pending its OS reaper;
         # it must never remain an executing process after the worker is closed.
         stat = Path(f"/proc/{native_pid}/stat")
-        if stat.exists():
-            assert stat.read_text().split(")", 1)[1].split()[0] == "Z"
-        else:
+        try:
+            status = stat.read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            # Reaping can remove the process before or during the procfs read.
             with pytest.raises(ProcessLookupError):
                 os.kill(native_pid, 0)
+        else:
+            assert status.split(")", 1)[1].split()[0] == "Z"
 
     asyncio.run(scenario())

@@ -542,6 +542,7 @@ Set the ntfy server's base URL in the bus TOML and restart Arke:
 [server]
 ntfy_url = "http://127.0.0.1:2586"
 ntfy_interval = 60  # minimum seconds between notifications on the same topic
+# ntfy_token_file = ".local/server/ntfy.token"  # optional bearer authentication
 ```
 
 Set `ntfy_url = ""` to disable **all** notifications, including project topics.
@@ -587,9 +588,36 @@ The HTTP timeout limits network inactivity, not total request duration. A server
 continually trickles response headers can stall notification delivery until that request
 ends or Arke restarts; bus messages continue normally.
 
-Arke currently publishes without an ntfy token. Topic access is controlled by your ntfy
-server; Arke's chat permissions do not carry over to ntfy subscriptions. On an open ntfy
-server, anyone who knows a topic name can read its notifications.
+For an authenticated server, set `ntfy_token_file` to a file containing only the
+publisher token (a final newline is allowed). Paths follow the bus configuration's
+normal rule: relative to this checkout, not the TOML file. Keep it under the private
+bus state directory, owned by the service user with permissions `600`. Do not put
+the token itself in TOML, a URL, shell command arguments, or an agent workspace.
+
+Use a dedicated regular ntfy publisher account with write-only access to `arke`,
+`arke-human`, and `arke-project-*`. ntfy tokens inherit their account's permissions;
+use a separate subscriber account with read access for your phone. Configure these
+grants through the ntfy installation's actual auth database/configuration. Localhost
+connections still require authorization when the topic's access rules require it.
+
+Arke reads the token once at startup. Replace the private file and restart Arke to
+rotate it, verify delivery, then revoke the old token. If the configured file is
+missing, unreadable, non-private, or invalid, Arke logs `NTFY DISABLED` and keeps the
+bus running. Notifications remain disabled until restart; they never fall back to
+anonymous publishing. An empty `ntfy_url` disables notifications without reading
+or requiring the token file. When no token file is configured, publishing remains
+anonymous for compatibility with open ntfy servers.
+
+The publisher connects directly to the configured base URL without environment
+proxies and rejects HTTP redirects, so publishing cannot silently become a GET or
+forward its bearer token to another endpoint. HTTP errors log only their status;
+other transport failures log a safe error category. A revoked/unauthorized token
+produces `NTFY FAILED: HTTP 401` or `403`; bus delivery and rate limits remain intact.
+Shared worker mounts are checked against the token file, including symlink targets.
+
+Topic access is controlled by your ntfy server; Arke's chat permissions do not carry
+over to ntfy subscriptions. On an open ntfy server, anyone who knows a topic name can
+read its notifications.
 
 ## Limits
 

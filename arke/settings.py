@@ -19,6 +19,7 @@ SCHEMA: dict[str, dict[str, type[Any] | tuple[type[Any], ...]]] = {
         "log_file": str,
         "assets_dir": str,
         "ntfy_url": str,
+        "ntfy_token_file": str,
         "ntfy_interval": (int, float),
         "horatio_url": str,
         "stale_seconds": (int, float),
@@ -90,6 +91,31 @@ def server_key(values: dict[str, Any]) -> str:
         if values.get("experimental_require_key", False)
         else ""
     )
+
+
+def read_ntfy_token(value: str) -> str:
+    """Read a bounded private bearer token; error messages never contain its value."""
+    if not value.strip():
+        raise ValueError("ntfy_token_file must name a private file")
+    with os.fdopen(os.open(path(value), os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError(
+                "ntfy token must be a private regular file owned by this user"
+            )
+        raw = stream.read(4097)
+        token = raw.removesuffix(b"\n").removesuffix(b"\r")
+        if (
+            info.st_size > 4096
+            or len(raw) > 4096
+            or not re.fullmatch(rb"[A-Za-z0-9._~+/-]+=*", token)
+        ):
+            raise ValueError("ntfy token must contain a nonempty ASCII bearer value")
+    return token.decode("ascii")
 
 
 def load(filename: Path | None = None) -> dict[str, Any]:

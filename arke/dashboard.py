@@ -13,6 +13,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -49,11 +50,20 @@ class Dashboard:
         )
         if config.assets_dir is not None:
             self.bus_config = replace(self.bus_config, assets_dir=config.assets_dir)
-        self.protected_paths = (
+        self.protected_paths: tuple[Path, ...] = (
             self.bus_config.state_dir,
             self.bus_config.log_file,
             self.bus_config.assets_dir or server.ASSETS,
         )
+        if token_file := self.bus_config.values.get("ntfy_token_file"):
+            try:
+                token_path = server.settings.path(token_file).resolve()
+            except (OSError, ValueError, RuntimeError):
+                # An unusable path disables notifications when Bus loads it.
+                # It cannot supply a credential that needs mount protection.
+                pass
+            else:
+                self.protected_paths += (token_path,)
         if self.bus_config.values.get("experimental_require_key"):
             self.protected_paths += (
                 server.settings.path(

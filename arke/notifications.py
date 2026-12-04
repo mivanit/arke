@@ -7,6 +7,8 @@ import http.client
 import re
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +19,14 @@ MAX_TOPICS = 128
 PREVIEW_BYTES = (
     2000  # Leave room for summary text under ntfy's default 4096-byte limit.
 )
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        # Redirected POSTs can become GETs and forward credentials across origins.
+        return None
 
 
 def project_topic(project: str) -> str:
@@ -46,8 +56,41 @@ class Pending:
 class Notifier:
     """One lazy worker per bus; a slow endpoint never blocks message delivery."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        token: str = "",
+        token_url: str = "",
+        disabled: bool = False,
+    ) -> None:
         self.clock = clock
+        self._token = token
+        self._token_url = token_url.rstrip("/")
+        self.disabled = disabled
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), NoRedirect()
+        )
+        if token:
+            try:
+                target = urllib.parse.urlsplit(token_url)
+                if (
+                    target.scheme not in ("http", "https")
+                    or not target.hostname
+                    or target.username is not None
+                    or target.password is not None
+                    or target.query
+                    or target.fragment
+                    or any(c.isspace() for c in token_url)
+                ):
+                    raise ValueError("invalid authenticated endpoint")
+                _ = target.port
+            except ValueError:
+                self.disabled = True
+                print(
+                    "NTFY DISABLED: authenticated ntfy_url must be an HTTP(S) base URL without credentials, query or fragment; fix it and restart Arke.",
+                    flush=True,
+                )
         self.changed = threading.Condition()
         self.pending: dict[tuple[str, str], Pending] = {}
         self.next_send = 0.0
@@ -55,7 +98,13 @@ class Notifier:
         self.worker: threading.Thread | None = None
 
     def publish(self, message: dict[str, Any], url: str, interval: float = 60) -> None:
-        if not url:
+        if not url or self.disabled:
+            return
+        if self._token and url.rstrip("/") != self._token_url:
+            print(
+                "NTFY FAILED: endpoint changed; restart Arke to reload notification credentials.",
+                flush=True,
+            )
             return
         targets = message["to"]
         kinds = {target["kind"] for target in targets}
@@ -140,13 +189,20 @@ class Notifier:
                 slot.due = now + slot.interval
                 self.next_send = now + SEND_GAP
             try:
+                headers = {"Title": title, "Priority": str(priority), "Tags": tag}
+                if self._token:
+                    headers["Authorization"] = "Bearer " + self._token
                 request = urllib.request.Request(
                     f"{url}/{topic}",
                     data=text.encode(),
                     method="POST",
-                    headers={"Title": title, "Priority": str(priority), "Tags": tag},
+                    headers=headers,
                 )
-                urllib.request.urlopen(request, timeout=5).close()
+                self.opener.open(request, timeout=5).close()
+            except urllib.error.HTTPError as error:
+                # Status is useful; server-provided reasons/URLs may echo secrets.
+                print(f"NTFY FAILED: HTTP {error.code}", flush=True)
+                error.close()
             except (OSError, ValueError, http.client.HTTPException) as error:
                 # No automatic retries or accumulated failure backlog.
-                print(f"NTFY FAILED: {error}", flush=True)
+                print(f"NTFY FAILED: {type(error).__name__}", flush=True)

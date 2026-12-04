@@ -37,9 +37,11 @@ def message(*targets: str, text: str = "hello") -> dict[str, Any]:
 
 
 class Delivery:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, token: str = "") -> None:
         self.now = 1000.0
-        self.notifier = notifications.Notifier(lambda: self.now)
+        self.notifier = notifications.Notifier(
+            lambda: self.now, token=token, token_url="http://ntfy.test/base"
+        )
         self.calls: list[Any] = []
         self.called = threading.Condition()
         self.fail: Exception | None = None
@@ -54,7 +56,7 @@ class Delivery:
                 raise failure
             return Mock()
 
-        monkeypatch.setattr(notifications.urllib.request, "urlopen", post)
+        monkeypatch.setattr(self.notifier.opener, "open", post)
 
     def wait(self, count: int) -> None:
         with self.called:
@@ -121,6 +123,7 @@ def test_exact_project_topics_and_legacy_topics(delivery: Delivery) -> None:
     delivery.wait(4)
     assert delivery.calls[-1].full_url.endswith("/arke")
     assert delivery.calls[-1].get_header("Priority") == "3"
+    assert all(call.get_header("Authorization") is None for call in delivery.calls)
 
 
 def test_bursts_are_summarized_without_losing_the_last_message(

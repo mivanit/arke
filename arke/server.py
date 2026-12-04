@@ -399,7 +399,21 @@ class Bus:
     def __init__(self, state_file: Path, config: BusConfig | None = None) -> None:
         self._config = config
         self.closing = threading.Event()
-        self.notifications = notifications.Notifier()
+        token, disabled = "", False
+        if self.config.ntfy_url and "ntfy_token_file" in self.config.values:
+            try:
+                token = settings.read_ntfy_token(self.config.values["ntfy_token_file"])
+            except (OSError, ValueError, RuntimeError) as error:
+                disabled = True
+                print(
+                    "NTFY DISABLED: cannot read a valid private ntfy_token_file "
+                    f"({type(error).__name__}); check its path, owner, permissions (chmod 600), "
+                    "and contents, then restart Arke. Bus messaging remains available.",
+                    flush=True,
+                )
+        self.notifications = notifications.Notifier(
+            token=token, token_url=self.config.ntfy_url, disabled=disabled
+        )
         self.state_file: Path = state_file.with_suffix(".sqlite3")
         self.store: Store = Store(self.state_file)
         self.cond: threading.Condition = (
@@ -2927,7 +2941,7 @@ class Bus:
                     ),
                     "color": self.colors.get(p),
                     "ntfy_topic": notifications.project_topic(p)
-                    if self.config.ntfy_url
+                    if self.config.ntfy_url and not self.notifications.disabled
                     else None,
                 }
                 for p in sorted(paths)
@@ -4015,7 +4029,7 @@ def main() -> None:
         threading.Thread(target=s.serve_forever, daemon=True).start()
     print(
         f"arke on {', '.join(f'http://{h}:{port}' for h in hosts)} (local host: {LOCAL_HOST}), logging to {LOG_FILE}, "
-        f"ntfy {NTFY_URL or 'off (ntfy_url empty)'}",
+        f"ntfy {'off (invalid notification configuration)' if Handler.bus.notifications.disabled else NTFY_URL or 'off (ntfy_url empty)'}",
         flush=True,
     )
     print(
