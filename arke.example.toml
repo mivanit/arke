@@ -11,6 +11,7 @@ experimental_require_key = false     # experimental, NO GUARANTEES; see DOCS.md 
 # assets_dir = ".local/web" # downloaded dashboard libraries, outside agent workspaces
 ntfy_url = ""                         # base URL, e.g. http://127.0.0.1:2586; empty disables all notifications
 # ntfy_interval = 60                  # minimum seconds between notifications per topic; bursts are summarized
+# ntfy_summary_interval = 3600        # silent count-only summary on arke; 0 disables just this summary
 # ntfy_token_file = ".local/server/ntfy.token" # optional private publisher token; unreadable/invalid disables only notifications
 # Horatio (https://github.com/mivanit/horatio) is a separate machine-history service; set its URL to show
 # CPU/memory history on the analytics pages.

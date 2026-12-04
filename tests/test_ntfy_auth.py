@@ -298,7 +298,7 @@ def test_authentication_errors_preserve_rate_limits_and_do_not_log_secrets(
         delivery.advance(55)
         delivery.wait(3)
         delivery.publish("*")
-        delivery.advance(5)
+        delivery.advance(3540)
         delivery.wait(4)
         assert all(
             call.get_header("Authorization") == "Bearer tk_fixture-only"

@@ -1774,7 +1774,12 @@ class Bus:
             self.record("message", **m)
             self.save()
         self.notifications.publish(
-            m, self.config.ntfy_url, float(self.config.values.get("ntfy_interval", 60))
+            m,
+            self.config.ntfy_url,
+            float(self.config.values.get("ntfy_interval", 60)),
+            summary_interval=float(
+                self.config.values.get("ntfy_summary_interval", 3600)
+            ),
         )
         return {
             **r,

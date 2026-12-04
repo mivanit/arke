@@ -542,6 +542,7 @@ Set the ntfy server's base URL in the bus TOML and restart Arke:
 [server]
 ntfy_url = "http://127.0.0.1:2586"
 ntfy_interval = 60  # minimum seconds between notifications on the same topic
+ntfy_summary_interval = 3600  # count-only activity summary; 0 disables just the summary
 # ntfy_token_file = ".local/server/ntfy.token"  # optional bearer authentication
 ```
 
@@ -555,7 +556,7 @@ Subscribe to the topics you want in your ntfy app:
 | Topic | Messages | Priority |
 |---|---|---|
 | `arke-human` | Bus messages explicitly addressed to `human` | High |
-| `arke` | Other bus messages | Normal for broadcasts, minimum/silent otherwise |
+| `arke` | Count of all bus messages, once an hour by default; no names or message text | Minimum/silent |
 | `arke-project-research` | Bus messages explicitly addressed to `/research` | Minimum/silent |
 
 Every project gets its own topic automatically on its first post. ntfy topics are flat,
@@ -567,13 +568,22 @@ as `ntfy_topic` by the project APIs when notifications are enabled.
 
 Project routing uses explicit recipients, not agent memberships: DMs and broadcasts
 do not fan out to every project, and `/team/research` does not also publish to `/team`.
-A message addressed to several projects appears once on each project topic. Existing
-`arke`/`arke-human` subscriptions still receive those messages, so subscribe to project
-topics **or** the global feed to avoid duplicate notifications. Conversation chat turns,
+A message addressed to several projects appears once on each project topic; if it also
+targets `human`, it appears on `arke-human` too. Conversation chat turns,
 tool activity, approvals, and lifecycle changes are not automatically published.
 
-The first notification can go out immediately. Further messages on the same topic
-are combined until its cooldown expires: one summary gives the count and latest
+The global `arke` topic now carries only an activity count, replacing its previous
+message previews. Every accepted bus message counts once, including messages to humans,
+DMs, broadcasts, and messages addressed to several projects. Retrying a send with the
+same request ID does not count it again. For example: `42 bus messages sent.`
+The first summary waits a full `ntfy_summary_interval` after activity begins; subsequent
+summaries wait at least that interval. Idle windows send nothing. After an idle cooldown
+expires, new activity starts a fresh full window. Set `ntfy_summary_interval = 0` to
+disable this summary while keeping human and project alerts. Restart after changing
+configuration. Summary counts are in memory, with no replay after restart or failure.
+
+The first human or project notification can go out immediately. Further messages on
+the same topic are combined until its cooldown expires: one summary gives the count and latest
 message preview. The default cooldown is 60 seconds; `ntfy_interval` must be positive.
 All topics combined are limited to one HTTP attempt every five seconds, so simultaneous
 notifications may wait. Previews contain at most 2,000 UTF-8 bytes of message text;

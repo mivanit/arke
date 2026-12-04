@@ -1855,7 +1855,8 @@ class TestServer:
             patch.object(server, "NTFY_URL", "ntfy.local"),
             patch("builtins.print") as printed,
         ):
-            assert self.bus.send("human", {"to": ["alice"], "text": "hi"})["id"] == 1
+            # Human alerts still publish immediately; DMs now wait for the hourly count.
+            assert self.bus.send("alice", {"to": ["human"], "text": "hi"})["id"] == 1
             time.sleep(0.2)  # the post runs in a thread
         assert "NTFY FAILED" in str(printed.call_args)
 

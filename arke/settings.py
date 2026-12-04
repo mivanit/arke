@@ -21,6 +21,7 @@ SCHEMA: dict[str, dict[str, type[Any] | tuple[type[Any], ...]]] = {
         "ntfy_url": str,
         "ntfy_token_file": str,
         "ntfy_interval": (int, float),
+        "ntfy_summary_interval": (int, float),
         "horatio_url": str,
         "stale_seconds": (int, float),
         "process_interval": (int, float),
@@ -156,6 +157,12 @@ def load(filename: Path | None = None) -> dict[str, Any]:
             ):
                 raise ValueError(
                     f"{filename}: server.{key} must be a finite number greater than zero"
+                )
+            if key == "ntfy_summary_interval" and (
+                not math.isfinite(value) or value < 0
+            ):
+                raise ValueError(
+                    f"{filename}: server.{key} must be a finite nonnegative number"
                 )
             if (
                 key in ("state_dir", "log_file", "assets_dir", "url", "key_file")

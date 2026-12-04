@@ -67,9 +67,18 @@ class Delivery:
             self.now += seconds
             self.notifier.changed.notify_all()
 
-    def publish(self, *targets: str, text: str = "hello", interval: float = 60) -> None:
+    def publish(
+        self,
+        *targets: str,
+        text: str = "hello",
+        interval: float = 60,
+        summary_interval: float = 3600,
+    ) -> None:
         self.notifier.publish(
-            message(*targets, text=text), "http://ntfy.test/base/", interval
+            message(*targets, text=text),
+            "http://ntfy.test/base/",
+            interval,
+            summary_interval=summary_interval,
         )
 
 
@@ -103,7 +112,7 @@ def test_topics_are_valid_distinct_and_stable() -> None:
     assert topics == [notifications.project_topic(path) for path in paths]
 
 
-def test_exact_project_topics_and_legacy_topics(delivery: Delivery) -> None:
+def test_exact_project_topics_and_global_summary(delivery: Delivery) -> None:
     delivery.publish("/team/child", "/other", "/other", "human")
     delivery.wait(1)
     assert delivery.calls[0].full_url.endswith("/arke-human")
@@ -119,10 +128,11 @@ def test_exact_project_topics_and_legacy_topics(delivery: Delivery) -> None:
     }
     assert all(call.get_header("Priority") == "1" for call in delivery.calls[1:])
     delivery.publish("*")
-    delivery.advance(5)
+    delivery.advance(3590)
     delivery.wait(4)
     assert delivery.calls[-1].full_url.endswith("/arke")
-    assert delivery.calls[-1].get_header("Priority") == "3"
+    assert delivery.calls[-1].get_header("Priority") == "1"
+    assert delivery.calls[-1].data == b"2 bus messages sent."
     assert all(call.get_header("Authorization") is None for call in delivery.calls)
 
 
@@ -140,18 +150,87 @@ def test_bursts_are_summarized_without_losing_the_last_message(
     delivery.wait(2)
     assert delivery.calls[-1].data.decode().endswith("message 99")
     assert delivery.calls[-1].get_header("Title").startswith("100 messages")
-    assert not any(slot.count for slot in delivery.notifier.pending.values())
+    assert slot.count == 0
+
+
+def test_summary_waits_an_hour_and_counts_without_reading_message_content(
+    delivery: Delivery,
+) -> None:
+    # A global count needs neither names nor message text, even for broadcasts.
+    for kind in ("agent", "broadcast", "agent"):
+        delivery.notifier.publish({"to": [{"kind": kind}]}, "http://ntfy.test/base")
+    slot = delivery.notifier.pending[("http://ntfy.test/base", "arke")]
+    assert slot.count == 3 and slot.due == delivery.now + 3600
+    assert (slot.title, slot.text, slot.tag) == ("", "", "")
+    delivery.advance(3599)
+    assert not delivery.calls
+    delivery.advance(1)
+    delivery.wait(1)
+    request = delivery.calls[0]
+    assert request.data == b"3 bus messages sent."
+    assert request.get_header("Title") == "Arke activity"
+    assert request.get_header("Priority") == "1"
+    assert request.get_header("Tags") == ""
+    # Idle hours produce no notifications, and new activity starts a full window.
+    delivery.advance(7200)
+    delivery.publish("robot", text="private content")
+    slot = delivery.notifier.pending[("http://ntfy.test/base", "arke")]
+    assert slot.due == delivery.now + 3600 and slot.count == 1
+    assert len(delivery.calls) == 1
+    delivery.advance(3600)
+    delivery.wait(2)
+    assert delivery.calls[-1].data == b"1 bus message sent."
+
+
+def test_summary_can_be_disabled_without_disabling_human_or_project_alerts(
+    delivery: Delivery,
+) -> None:
+    delivery.publish("robot", summary_interval=0)
+    delivery.publish("*", summary_interval=0)
+    assert delivery.notifier.worker is None and not delivery.notifier.pending
+    delivery.publish("human", "/room", summary_interval=0)
+    delivery.wait(1)
+    delivery.advance(5)
+    delivery.wait(2)
+    assert {request.full_url.rsplit("/", 1)[-1] for request in delivery.calls} == {
+        "arke-human",
+        "arke-project-room",
+    }
+    assert ("http://ntfy.test/base", "arke") not in delivery.notifier.pending
+
+
+def test_summary_uses_custom_interval_and_drops_failed_batches(
+    delivery: Delivery,
+) -> None:
+    delivery.fail = OSError("offline")
+    delivery.publish("robot", summary_interval=120)
+    delivery.advance(120)
+    delivery.wait(1)
+    assert delivery.calls[0].data == b"1 bus message sent."
+    delivery.fail = None
+    # A new batch contains only new messages, including out-of-order IDs.
+    for number in (3, 2):
+        delivery.notifier.publish(
+            message("robot") | {"id": number},
+            "http://ntfy.test/base",
+            summary_interval=120,
+        )
+    delivery.advance(119)
+    assert len(delivery.calls) == 1
+    delivery.advance(1)
+    delivery.wait(2)
+    assert delivery.calls[-1].data == b"2 bus messages sent."
 
 
 def test_global_spacing_and_custom_topic_interval(delivery: Delivery) -> None:
     delivery.publish("human", interval=300)
     delivery.wait(1)
     delivery.publish("human", text="later", interval=300)
-    delivery.publish("robot")
+    delivery.publish("/room")
     assert len(delivery.calls) == 1
     delivery.advance(5)
     delivery.wait(2)
-    assert delivery.calls[-1].full_url.endswith("/arke")
+    assert delivery.calls[-1].full_url.endswith("/arke-project-room")
     assert (
         delivery.notifier.pending[("http://ntfy.test/base", "arke-human")].due == 1300
     )
@@ -269,13 +348,20 @@ def test_protocol_failure_does_not_stop_later_notifications(
     assert "NTFY FAILED" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("summary_interval", [0, 3600, 7200])
 def test_bus_uses_its_endpoint_and_deduplicates_retries(
-    bus: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    bus: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_interval: int,
 ) -> None:
     from server import BusConfig
 
     config = tmp_path / "bus.toml"
-    config.write_text('[server]\nntfy_url="http://serverus:2586"\nntfy_interval=120\n')
+    config.write_text(
+        '[server]\nntfy_url="http://serverus:2586"\nntfy_interval=120\n'
+        f"ntfy_summary_interval={summary_interval}\n"
+    )
     bus._config = BusConfig.from_file(config)
     sent = Mock()
     monkeypatch.setattr(bus.notifications, "publish", sent)
@@ -283,7 +369,9 @@ def test_bus_uses_its_endpoint_and_deduplicates_retries(
     payload = {"to": ["/research"], "text": "hello", "request_id": "once"}
     bus.send("human", payload)
     bus.send("human", payload)
-    sent.assert_called_once_with(bus.messages[0], "http://serverus:2586", 120)
+    sent.assert_called_once_with(
+        bus.messages[0], "http://serverus:2586", 120, summary_interval=summary_interval
+    )
     room = next(row for row in bus.project_tree() if row["path"] == "/research")
     assert room["ntfy_topic"] == "arke-project-research"
     # Disabled buses never advertise a notification topic.

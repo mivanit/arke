@@ -97,7 +97,14 @@ class Notifier:
         self.closed = False
         self.worker: threading.Thread | None = None
 
-    def publish(self, message: dict[str, Any], url: str, interval: float = 60) -> None:
+    def publish(
+        self,
+        message: dict[str, Any],
+        url: str,
+        interval: float = 60,
+        *,
+        summary_interval: float = 3600,
+    ) -> None:
         if not url or self.disabled:
             return
         if self._token and url.rstrip("/") != self._token_url:
@@ -108,19 +115,24 @@ class Notifier:
             return
         targets = message["to"]
         kinds = {target["kind"] for target in targets}
-        priority = 4 if "human" in kinds else 3 if "broadcast" in kinds else 1
-        topics = {"arke-human" if "human" in kinds else "arke": priority}
+        topics = {"arke-human": 4} if "human" in kinds else {}
         topics.update(
             (project_topic(target["name"]), 1)
             for target in targets
             if target["kind"] == "project"
         )
-        title = f"{message['from']} -> " + ", ".join(t["name"] for t in targets)
-        title = title[:200]
-        raw = message["text"].encode()
-        text = raw[:PREVIEW_BYTES].decode("utf-8", errors="ignore")
-        if len(raw) > PREVIEW_BYTES:
-            text += "\n[truncated; full message in Arke]"
+        title, text = "", ""
+        if topics:
+            title = f"{message['from']} -> " + ", ".join(t["name"] for t in targets)
+            title = title[:200]
+            raw = message["text"].encode()
+            text = raw[:PREVIEW_BYTES].decode("utf-8", errors="ignore")
+            if len(raw) > PREVIEW_BYTES:
+                text += "\n[truncated; full message in Arke]"
+        if summary_interval > 0:
+            topics = {"arke": 1, **topics}
+        if not topics:
+            return
         with self.changed:
             if self.closed:
                 return
@@ -132,16 +144,20 @@ class Notifier:
                 if slot.count or slot.due > now
             }
             for topic, level in topics.items():
+                summary = topic == "arke"
+                topic_interval = summary_interval if summary else interval
                 key = (url.rstrip("/"), topic)
                 slot = self.pending.get(key)
                 if slot is None:
                     if len(self.pending) >= MAX_TOPICS:
                         continue  # Notification overload never becomes bus backpressure.
-                    slot = self.pending[key] = Pending(now, interval)
+                    slot = self.pending[key] = Pending(
+                        now + topic_interval if summary else now, topic_interval
+                    )
                 slot.count += 1
-                slot.interval = interval
+                slot.interval = topic_interval
                 # Concurrent sends can reach us in a different order after the bus commit.
-                if message.get("id", 0) >= slot.latest_id:
+                if not summary and message.get("id", 0) >= slot.latest_id:
                     slot.title, slot.text, slot.tag = title, text, message["mode"]
                     slot.latest_id = message.get("id", 0)
                 slot.priority = max(slot.priority, level)
@@ -179,7 +195,10 @@ class Notifier:
                     self.changed.wait(min(delay, 60))
                     continue
                 title, text = slot.title, slot.text
-                if slot.count > 1:
+                if topic == "arke":
+                    title = "Arke activity"
+                    text = f"{slot.count} bus {'message' if slot.count == 1 else 'messages'} sent."
+                elif slot.count > 1:
                     title = f"{slot.count} messages - {topic}"
                     text = f"{slot.count} new messages. Latest: {slot.title}\n\n{text}"
                 priority, tag = slot.priority, slot.tag
