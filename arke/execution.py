@@ -21,6 +21,7 @@ class ExecutionContext:
     agent_call: Callable[[str, dict[str, Any]], Any] | None = field(
         default=None, repr=False
     )
+    attachment_view: Path | None = None
     protected_paths: tuple[Path, ...] = ()
     on_failure: Callable[[], None] | None = field(default=None, repr=False)
     failure: Exception | None = field(default=None, init=False)

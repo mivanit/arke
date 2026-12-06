@@ -25,6 +25,7 @@ from arke.dashboard import Dashboard
 from arke.delegation import Delegation
 from arke.execution import ExecutionContext
 from arke.harnesses import Adapter, Event, Launch
+from arke.harnesses.base import Turn
 from arke.harnesses.claude import Claude
 from arke.harnesses.codex import Codex
 from arke.runner import Runner
@@ -405,7 +406,7 @@ class InertChild:
         assert self.context.agent_call is None
         return "inert-child"
 
-    async def run(self, text: str) -> AsyncIterator[Event]:
+    async def run(self, text: str | Turn) -> AsyncIterator[Event]:
         self.runs += 1
         yield Event("started")
         yield Event("message", {"text": text})

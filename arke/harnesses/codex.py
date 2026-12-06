@@ -15,6 +15,7 @@ from .base import (
     Event,
     Launch,
     SubscriptionRequired,
+    Turn,
     native_reference,
     subscription_environment,
 )
@@ -281,10 +282,24 @@ class Codex:
                 "Timed out waiting for Codex MCP servers: " + ", ".join(sorted(pending))
             ) from None
 
-    async def run(self, text: str) -> AsyncIterator[Event]:
+    async def run(self, text: str | Turn) -> AsyncIterator[Event]:
         params: dict[str, Any] = {
             "threadId": self.thread,
-            "input": [{"type": "text", "text": text}],
+            "input": [
+                {
+                    "type": "text",
+                    "text": text.prompt() if isinstance(text, Turn) else text,
+                }
+            ]
+            + (
+                [
+                    {"type": "localImage", "path": item["path"]}
+                    for item in text.files
+                    if item.get("media_type")
+                ]
+                if isinstance(text, Turn)
+                else []
+            ),
             "approvalPolicy": "untrusted",
             "approvalsReviewer": "user",
         }

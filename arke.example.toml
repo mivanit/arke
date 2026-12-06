@@ -7,6 +7,7 @@ tailscale = false
 experimental_require_key = false     # experimental, NO GUARANTEES; see DOCS.md before enabling
 # key_file = ".local/key"             # the default; used only when experimental_require_key = true
 # state_dir = ".local/server"
+# files_dir = ".local/server/files"  # optional separate disk; no automatic deletion
 # log_file = ".local/server/log.jsonl"
 # assets_dir = ".local/web" # downloaded dashboard libraries, outside agent workspaces
 ntfy_url = ""                         # base URL, e.g. http://127.0.0.1:2586; empty disables all notifications

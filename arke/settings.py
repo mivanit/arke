@@ -16,6 +16,7 @@ SCHEMA: dict[str, dict[str, type[Any] | tuple[type[Any], ...]]] = {
         "port": int,
         "tailscale": bool,
         "state_dir": str,
+        "files_dir": str,
         "log_file": str,
         "assets_dir": str,
         "ntfy_url": str,
@@ -165,7 +166,15 @@ def load(filename: Path | None = None) -> dict[str, Any]:
                     f"{filename}: server.{key} must be a finite nonnegative number"
                 )
             if (
-                key in ("state_dir", "log_file", "assets_dir", "url", "key_file")
+                key
+                in (
+                    "state_dir",
+                    "files_dir",
+                    "log_file",
+                    "assets_dir",
+                    "url",
+                    "key_file",
+                )
                 and not value.strip()
             ):
                 raise ValueError(f"{filename}: {section}.{key} must not be empty")

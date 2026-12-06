@@ -23,7 +23,7 @@ from typing import Any
 from .diagnostics import ExecutionFailure, StderrTail
 from .execution import ExecutionContext
 from .harnesses import Event, Launch
-from .harnesses.base import native_data_paths
+from .harnesses.base import Turn, native_data_paths
 from .harnesses.events import READ_BATCH, EventBuffer, event_buffer
 from .wire import MAX_FRAME, encode_frame
 
@@ -105,6 +105,14 @@ class Runner:
             raise ValueError("runner must be local or container")
         validate_isolation(self.launch, self.context.protected_paths)
         assert self.launch.native_home is not None
+        if self.context.attachment_view is not None:
+            from .files import private_dir
+
+            private_dir(self.context.attachment_view)
+            if "," in str(self.context.attachment_view):
+                raise ValueError(
+                    "attachment directory cannot contain commas for a container mount"
+                )
         self.container = "arke-worker-" + uuid.uuid4().hex
         return [
             "docker",
@@ -140,6 +148,14 @@ class Runner:
             f"type=bind,src={self.launch.cwd.resolve()},dst=/workspace",
             "--mount",
             f"type=bind,src={self.launch.native_home.resolve()},dst=/home/agent",
+            *(
+                [
+                    "--mount",
+                    f"type=bind,src={self.context.attachment_view},dst=/mnt/arke/attachments,readonly",
+                ]
+                if self.context.attachment_view
+                else []
+            ),
             "--workdir",
             "/workspace",
             "--entrypoint",
@@ -310,10 +326,22 @@ class Runner:
                 },
             )
 
-    async def run(self, text: str) -> AsyncIterator[Event]:
+    async def run(self, text: str | Turn) -> AsyncIterator[Event]:
         if self.events.failure is not None:
             raise self.events.failure
-        await self._call("run", {"text": text})
+        if isinstance(text, Turn):
+            files = [
+                item
+                | {
+                    "path": str(Path("/mnt/arke/attachments") / Path(item["path"]).name)
+                    if self.container
+                    else item["path"]
+                }
+                for item in text.files
+            ]
+            await self._call("run", {"text": text.text, "files": files})
+        else:
+            await self._call("run", {"text": text})
         while True:
             event = await self.events.get()
             if isinstance(event, Exception):

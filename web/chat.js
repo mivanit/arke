@@ -90,14 +90,21 @@ export class ArkeChat extends HTMLElement {
         <div id="history" role="log" aria-label="Conversation"></div><div id="preview"></div>
       </div>
       <div class="attention"><div id="approvals"></div><div id="queue"></div></div>
-      <form id="compose"><div class="composer"><label for="message" class="sr-only">Message</label><textarea id="message" required maxlength="100000" placeholder="Message your agent…" rows="2"></textarea>
-        <div class="compose-actions"><label id="interrupt-label" hidden><input type="checkbox" id="interrupt"> Interrupt and redirect</label><button id="send" type="submit">Send</button></div></div>
+      <form id="compose"><div class="composer"><label for="message" class="sr-only">Message</label><textarea id="message" maxlength="100000" placeholder="Message your agent…" rows="2"></textarea>
+        <div id="files"></div><div class="compose-actions"><button id="attach" type="button">Attach file</button><input id="file-input" type="file" multiple hidden><label id="interrupt-label" hidden><input type="checkbox" id="interrupt"> Interrupt and redirect</label><button id="send" type="submit">Send</button></div></div>
         <div id="retry-recovery" hidden><span>This message may already have been accepted. Stopping retries does not cancel it. Check the conversation before sending it again.</span><button id="stop-retrying" type="button">Stop retrying</button></div>
         <div class="compose-footnote"><span id="send-hint">Messages run in order.</span><span class="keyboard-hint">Ctrl / ⌘ + Enter to send</span></div>
       </form>
     </section><dialog id="detail" aria-label="Full output"><button id="close-detail">Close</button><pre id="detail-text"></pre></dialog>`;
+    this.attachments = []; this.failedUploads = []; this.uploading = 0; this.objectURLs = [];
     this.generation = 0; this.historyGeneration = 0; this.draftRevision = 0;
     this.$ = id => this.shadowRoot.getElementById(id);
+    this.$('attach').onclick = () => this.$('file-input').click();
+    this.$('file-input').onchange = () => { this.addFiles(Array.from(this.$('file-input').files)); this.$('file-input').value = ''; };
+    this.$('message').addEventListener('paste', e => {
+      const files = Array.from(e.clipboardData?.files || []);
+      if (files.length) { e.preventDefault(); this.addFiles(files); }
+    });
     this.$('compose').onsubmit = e => { e.preventDefault(); this.send(); };
     this.$('message').onkeydown = e => {
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); this.send(); }
@@ -128,9 +135,9 @@ export class ArkeChat extends HTMLElement {
   }
 
   async open({ id, request, owner = false, viewer = null, preserveDraft = false }) {
-    const draft = preserveDraft && id === this.id && viewer?.id === this.viewer?.id ? { text: this.$('message').value, interrupt: this.$('interrupt').checked, pending: this.pending, pendingDraftRevision: this.pendingDraftRevision } : null;
+    const draft = preserveDraft && id === this.id && viewer?.id === this.viewer?.id ? { text: this.$('message').value, interrupt: this.$('interrupt').checked, pending: this.pending, pendingDraftRevision: this.pendingDraftRevision, attachments: this.attachments } : null;
     this.disconnect();
-    this.sending = false; this.controlling = false;
+    this.sending = false; this.controlling = false; this.uploading = 0; this.failedUploads = [];
     this.id = id; this.request = request; this.owner = owner; this.viewer = viewer; this.snapshot = null; this.snapshotHistorySeen = false; this.history = new Map();
     this.tail = new Map(); this.rows = new Map(); this.browsing = false; this.tailHasEarlier = false;
     this.detailGeneration = (this.detailGeneration || 0) + 1; this.$('detail').close(); this.$('detail-text').textContent = '';
@@ -146,6 +153,8 @@ export class ArkeChat extends HTMLElement {
     this.approvalsSignature = ''; this.$('error').textContent = ''; this.$('message').value = '';
     this.$('interrupt').checked = false; this.$('interrupt').disabled = true;
     try { this.pending = id ? JSON.parse(sessionStorage.getItem(this.pendingKey(id)) || 'null') : null; } catch { this.pending = null; }
+    try { this.attachments = draft ? draft.attachments : JSON.parse(sessionStorage.getItem(this.pendingKey(id) + '.files') || '[]'); } catch { this.attachments = []; }
+    this.renderFiles();
     if (draft) this.pending = draft.pending;
     this.pendingDraftRevision = draft ? draft.pendingDraftRevision : this.draftRevision;
     if (this.pending) { this.$('message').value = this.pending.text; this.$('send').textContent = 'Retry same message'; }
@@ -159,7 +168,9 @@ export class ArkeChat extends HTMLElement {
 
   disconnectedCallback() { this.disconnect(); }
   resizeComposer() { const input = this.$('message'); input.style.height = '68px'; input.style.height = Math.min(180, Math.max(68, input.scrollHeight)) + 'px'; }
-  disconnect() { this.generation++; if (this.controller) this.controller.abort(); }
+  disconnect() {
+    for (const url of this.objectURLs) URL.revokeObjectURL(url);
+    this.objectURLs = []; this.generation++; if (this.controller) this.controller.abort(); }
   path(suffix = '') { return '/api/conversations/' + encodeURIComponent(this.id) + suffix; }
 
   async action(suffix, body) {
@@ -203,8 +214,10 @@ export class ArkeChat extends HTMLElement {
   renderControls() {
     const s = this.snapshot;
     this.renderRetryRecovery();
-    this.$('send').disabled = this.sending || !this.can('send') || !s || (!!s.archived && !this.pending);
-    this.$('send').textContent = this.pending ? (s?.archived ? 'Check delivery' : 'Retry same message') : s?.paused || s?.held ? 'Queue message' : 'Send';
+    this.renderFiles();
+    this.$('send').disabled = this.sending || this.uploading > 0 || this.failedUploads.length > 0 || !this.can('send') || !s || (!!s.archived && !this.pending);
+    this.$('attach').disabled = !this.can('send') || !s || !!s.archived || !!this.pending || this.sending;
+    this.$('send').textContent = this.uploading ? 'Uploading…' : this.pending ? (s?.archived ? 'Check delivery' : 'Retry same message') : s?.paused || s?.held ? 'Queue message' : 'Send';
     this.$('message').disabled = !this.can('send') || !!s?.archived;
     this.$('interrupt').disabled = !this.can('interrupt') || !s?.active || !!s.paused || !!s.stopping || !!s.retiring || !!s.interrupting || !!s.archived;
     this.$('interrupt-label').hidden = this.$('interrupt').disabled;
@@ -243,13 +256,80 @@ export class ArkeChat extends HTMLElement {
     this.renderControls();
   }
 
+  renderFiles() {
+    this.$('files').replaceChildren();
+    for (const file of this.attachments) {
+      const row = element('div', file.name + ' · ' + Math.ceil(file.size / 1000) + ' kB ', this.$('files'));
+      const remove = element('button', 'Remove', row); remove.type = 'button';
+      remove.disabled = !!this.pending || this.sending;
+      remove.onclick = () => { this.attachments = this.attachments.filter(item => item.id !== file.id); this.draftRevision++; this.renderFiles(); };
+    }
+    for (const pending of this.failedUploads) {
+      const row = element('div', pending.file.name + ' · Upload not confirmed ', this.$('files'));
+      const retry = element('button', 'Retry upload', row); retry.type = 'button'; retry.disabled = !!this.uploading;
+      retry.onclick = () => this.addFiles([], [pending]);
+      const remove = element('button', 'Remove from draft', row); remove.type = 'button'; remove.disabled = !!this.uploading;
+      remove.onclick = () => { this.failedUploads = this.failedUploads.filter(item => item !== pending); this.renderControls(); };
+    }
+    try { sessionStorage.setItem(this.pendingKey(this.id) + '.files' , JSON.stringify(this.attachments)); } catch { /* memory-only */ }
+  }
+
+  async addFiles(files, retries = []) {
+    if (!this.id || !this.can('send') || this.sending || this.pending || this.uploading) return;
+    if (this.attachments.length + files.length + this.failedUploads.length > 10 || files.some(file => file.size > 10000000)) {
+      this.$('error').textContent = 'Attach up to 10 files, at most 10 MB each.'; return;
+    }
+    const generation = this.generation, request = this.request, path = this.path('/files/');
+    const batch = retries.length ? retries : files.map(file => ({ file, id: uuid() }));
+    this.failedUploads = [...this.failedUploads.filter(item => !retries.includes(item)), ...batch];
+    this.uploading++; this.renderControls();
+    try {
+      for (const pending of batch) {
+        const {file, id} = pending;
+        const uploaded = await request(path + id + '?name=' + encodeURIComponent(file.name), { method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' } });
+        if (generation !== this.generation) return;
+        this.failedUploads = this.failedUploads.filter(item => item !== pending);
+        this.attachments.push(uploaded); this.draftRevision++; this.renderFiles();
+      }
+      this.$('error').textContent = '';
+    } catch (error) {
+      if (generation === this.generation) this.$('error').textContent = 'Upload failed: ' + error.message + '. Retry the upload before sending. No message was sent.';
+    } finally {
+      if (generation === this.generation) { this.uploading--; this.renderControls(); }
+    }
+  }
+
+  async openFile(file, row, preview = false) {
+    const generation = this.generation, request = this.request, path = this.path('/files/' + file.id);
+    try {
+      const response = await request(path + (preview ? '?preview=1' : ''), { stream: true });
+      const blob = await response.blob();
+      if (generation !== this.generation || !row.isConnected) return;
+      const url = URL.createObjectURL(blob); this.objectURLs.push(url);
+      if (preview && ['image/png', 'image/jpeg', 'image/webp'].includes(blob.type)) {
+        const image = element('img', undefined, row); image.src = url; image.alt = file.name; image.style.cssText = 'display:block;max-width:100%;max-height:360px';
+      } else {
+        const link = element('a', undefined, row); link.href = url; link.download = file.name; link.click(); link.remove();
+        URL.revokeObjectURL(url); this.objectURLs = this.objectURLs.filter(item => item !== url);
+      }
+    } catch (error) { if (generation === this.generation) this.$('error').textContent = error.message; }
+  }
+
+  renderAttachments(files, row) {
+    for (const file of files || []) {
+      const line = element('div', undefined, row);
+      element('button', file.name + ' · Download', line).onclick = () => this.openFile(file, line);
+      if (/\.(png|jpe?g|webp)$/i.test(file.name)) element('button', 'Preview', line).onclick = () => this.openFile(file, line, true);
+    }
+  }
+
   async send() {
     if (this.$('send').disabled) return;
     const retrying = !!this.pending;
     if (!this.pending) {
       const text = this.$('message').value;
-      if (!text.trim()) return;
-      this.pending = { request_id: uuid(), text, interrupt: this.$('interrupt').checked, target: this.snapshot?.active || null };
+      if (!text.trim() && !this.attachments.length) return;
+      this.pending = { request_id: uuid(), text, interrupt: this.$('interrupt').checked, target: this.snapshot?.active || null, attachments: this.attachments.map(file => file.id) };
       this.pendingDraftRevision = this.draftRevision;
       try { sessionStorage.setItem(this.pendingKey(this.id), JSON.stringify(this.pending)); } catch { /* memory-only */ }
     }
@@ -261,7 +341,7 @@ export class ArkeChat extends HTMLElement {
       this.clearStoredPending(pendingKey, pending);
       if (generation !== this.generation) return;
       this.pending = null;
-      if (this.draftRevision === draftRevision && this.$('message').value === pending.text) { this.$('message').value = ''; this.$('interrupt').checked = false; }
+      if (this.draftRevision === draftRevision && this.$('message').value === pending.text) { this.$('message').value = ''; this.$('interrupt').checked = false; this.attachments = []; this.renderFiles(); }
       this.resizeComposer();
       this.$('send').textContent = 'Send'; this.$('error').textContent = this.snapshot?.error || '';
     } catch (error) {
@@ -358,6 +438,7 @@ export class ArkeChat extends HTMLElement {
       const label = { queued: 'Queued message', held: 'Waiting message', uncertain: 'Delivery uncertain' }[item.status] || item.status;
       element('b', label + ' · ' + originLabel(item.origin, item.actor, this.viewer), box);
       element('p', item.text, box);
+      this.renderAttachments(item.attachments, box);
       if (this.can('queue') && ['queued', 'held'].includes(item.status)) {
         element('button', 'Discard', box).onclick = () => this.action('/requests/' + encodeURIComponent(item.id) + '/discard', {});
       } else if (this.can('queue') && item.status === 'uncertain') {
@@ -438,6 +519,7 @@ export class ArkeChat extends HTMLElement {
           const details = element('details', undefined, row); element('summary', 'Tool activity', details);
           element('pre', JSON.stringify(item.data.details, null, 2), details);
         } else if (item.kind !== 'completed' || item.data.error || item.data.text) element('p', item.data.text || errorText(item.data.error) || item.data.status || '', row);
+        this.renderAttachments(item.data.attachments, row);
       }
       const next = previous ? previous.nextSibling : container.firstChild;
       if (row !== next) container.insertBefore(row, next);

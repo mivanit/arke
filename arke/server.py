@@ -59,6 +59,11 @@ from typing import Any, ClassVar, Literal, Never, TextIO
 from urllib.parse import ParseResult, parse_qs, unquote, urlparse
 
 if __package__:
+    from . import files
+else:
+    import files
+
+if __package__:
     from . import checkpoints
 else:
     import checkpoints
@@ -416,6 +421,13 @@ class Bus:
         )
         self.state_file: Path = state_file.with_suffix(".sqlite3")
         self.store: Store = Store(self.state_file)
+        self.files = files.Files(
+            self.store.db,
+            settings.path(self.config.values["files_dir"])
+            if self.config.values.get("files_dir")
+            else self.state_file.parent / "files",
+        )
+        self.upload_slots = threading.BoundedSemaphore(4)
         self.cond: threading.Condition = (
             threading.Condition()
         )  # guards everything; notified on new mail
@@ -1518,7 +1530,9 @@ class Bus:
             # continuation lines indented: a body can't start a line that reads as another header or as text
             # outside the mail (splitlines: U+2028 and the rest break lines too). Terminal codes are escaped
             # here, before the budget is measured, since Claude shows Stop feedback on screen.
-            text: str = "\n    ".join(printable(m["text"]).splitlines())
+            text: str = "\n    ".join(
+                printable(m["text"] + client.attachment_notice(m)).splitlines()
+            )
             raw: bytes = text.encode()
             cut: str = f"… (cut; full text: `arke log {m['from']}`)"
             # Reserve actual body text, separately from recipient names and the history pointer.
@@ -1590,7 +1604,8 @@ class Bus:
             raise HttpError(
                 400, "request_id must be a string of at most 100 characters"
             )
-        if not to or not text:
+        attachments = files.file_ids(body.get("attachments", []))
+        if not to or (not text and not attachments):
             raise HttpError(400, "need at least one recipient and a non-empty message")
         message_text: str = (
             f"Sub-agent {helper} requests that you send the following to {', '.join(to)} "
@@ -1622,7 +1637,9 @@ class Bus:
             if helper:
                 owner = hashlib.sha256(json.dumps([sid, helper]).encode()).hexdigest()
             fingerprint: str = hashlib.sha256(
-                json.dumps([to, text, mode]).encode()
+                json.dumps(
+                    [to, text, mode] + ([attachments] if attachments else [])
+                ).encode()
             ).hexdigest()
             if request_id:
                 previous: dict[str, Any] | None = next(
@@ -1643,6 +1660,12 @@ class Bus:
                         "replayed": True,
                         "forwarded_to_parent": bool(helper),
                     }
+            attached = [
+                self.files.get(
+                    fid, "bus", "user:" + actor["id"] if actor else sid or "human"
+                )
+                for fid in attachments
+            ]
             r: dict[str, Any] = (
                 {
                     "to": [{"name": sender, "kind": "agent"}],
@@ -1739,6 +1762,8 @@ class Bus:
                 "branch": src.get("branch", "") if src else "",
                 "projects": list(src["projects"]) if src else [],
             }
+            if attached:
+                m["attachments"] = attached
             if actor:
                 m["author"] = dict(actor)
             if request_id:
@@ -3575,6 +3600,9 @@ def dispatch(
             f"{mimetypes.guess_type(page)[0]}; charset=utf-8",
         )
     match method, parts:
+        case "GET", ["files", fid, "meta"]:
+            with bus.cond:
+                out = bus.files.get(fid, "bus", sid or "human")
         case "GET", ["help"]:
             text: str = (
                 (HERE / "help.md")
@@ -3815,6 +3843,9 @@ class Handler(BaseHTTPRequestHandler):
                         403,
                         "sub-agents have read-only access; sends go only to their parent",
                     )
+            file_parts = url.path.strip("/").split("/")
+            if len(file_parts) == 2 and file_parts[0] == "files":
+                return self.file_transfer(method, file_parts[1], query, sid or "human")
             body: dict[str, Any] = {}
             if method == "POST":
                 # Forms and no-cors fetches can submit without a preflight. Require a non-simple content type.
@@ -3865,6 +3896,71 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001 — a server bug: printed with its traceback, and answered (not a dropped connection)
             traceback.print_exc()
             return self.reply(500, {"error": f"server error: {type(e).__name__}: {e}"})
+
+    def file_transfer(
+        self, method: str, fid: str, query: dict[str, list[str]], owner: str
+    ) -> None:
+        try:
+            files.file_id(fid)
+            if method == "GET":
+                with self.bus.cond:
+                    meta = self.bus.files.get(fid, "bus", owner)
+                with files.open_regular(self.bus.files.objects / fid) as stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(meta["size"]))
+                    self.send_header("Content-Disposition", "attachment")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                    self.end_headers()
+                    while chunk := stream.read(files.CHUNK):
+                        self.wfile.write(chunk)
+                return
+            if self.headers.get("Content-Type") != "application/octet-stream":
+                raise HttpError(415, "use application/octet-stream")
+            if (
+                "Transfer-Encoding" in self.headers
+                or "Content-Length" not in self.headers
+            ):
+                raise HttpError(411, "send Content-Length")
+            length = int(self.headers["Content-Length"])
+            if not 0 <= length <= files.MAX_FILE_BYTES:
+                raise HttpError(413, "file exceeds 10 MB")
+            name = files.filename(query.get("name", [""])[0])
+            if not self.bus.upload_slots.acquire(blocking=False):
+                raise HttpError(429, "too many concurrent uploads")
+            upload = None
+            try:
+                upload = self.bus.files.begin()
+                remaining = length
+                deadline = time.monotonic() + 120
+                while remaining:
+                    self.connection.settimeout(
+                        max(0.01, min(30, deadline - time.monotonic()))
+                    )
+                    if time.monotonic() >= deadline:
+                        raise HttpError(408, "upload timed out")
+                    chunk = self.rfile.read(min(remaining, files.CHUNK))
+                    if not chunk:
+                        raise HttpError(400, "incomplete upload")
+                    upload.write(chunk)
+                    remaining -= len(chunk)
+                with self.bus.cond:
+                    meta = self.bus.files.finish(upload, fid, name, "bus", owner)
+                self.reply(200, meta)
+            finally:
+                self.bus.upload_slots.release()
+                if upload is not None:
+                    upload.close()
+        except HttpError as exc:
+            self.reply(exc.status, {"error": str(exc)})
+        except KeyError:
+            self.reply(404, {"error": "attachment not found"})
+        except ValueError as exc:
+            self.reply(400, {"error": str(exc)})
+        except OSError:
+            self.reply(503, {"error": "attachment storage or transfer unavailable"})
 
     def do_GET(self) -> None:
         self.route("GET")

@@ -13,9 +13,11 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import time
+import tomllib
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -25,8 +27,9 @@ if __package__:
 else:
     import settings
 if __package__:
-    from . import storage
+    from . import files, storage
 else:
+    import files
     import storage
 if __package__:
     from .storage import sync_dir
@@ -87,7 +90,7 @@ def whole_lines(source: BinaryIO) -> int:
     return 0
 
 
-def backup(state_file: Path, log_path: Path) -> Path:
+def backup(state_file: Path, log_path: Path, files_dir: Path | None = None) -> Path:
     """Write a new folder under <state folder>/backups: state.sqlite3.gz, log.jsonl.gz and manifest.json.
 
     The manifest is written last, after both archives are verified: a folder without one is a failed backup.
@@ -108,7 +111,43 @@ def backup(state_file: Path, log_path: Path) -> Path:
         with closing(
             sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
         ) as db:
-            messages: int = db.execute("SELECT count(*) FROM messages").fetchone()[0]
+            tables = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            messages: int = db.execute(
+                "SELECT count(*) FROM "
+                + ("messages" if "messages" in tables else "requests")
+            ).fetchone()[0]
+            attachments = (
+                list(db.execute("SELECT id,size,sha256 FROM attachments"))
+                if "attachments" in tables
+                else []
+            )
+        file_hashes: dict[str, str] = {}
+        if attachments:
+            objects = folder / "files" / "objects"
+            objects.mkdir(parents=True, mode=0o700)
+            for fid, size, digest in attachments:
+                files.file_id(fid)
+                destination = objects / fid
+                with (
+                    files.open_regular(
+                        (files_dir or state_file.parent / "files") / "objects" / fid
+                    ) as source,
+                    destination.open("xb") as out,
+                ):
+                    shutil.copyfileobj(source, out, files.CHUNK)
+                with destination.open("rb") as stream:
+                    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                    os.fsync(stream.fileno())
+                if destination.stat().st_size != size or actual != digest:
+                    raise OSError("attachment backup failed checksum verification")
+                file_hashes["files/objects/" + fid] = digest
+            sync_dir(objects)
+            sync_dir(objects.parent)
         with database.open("rb") as db_file:
             db_hashes: dict[str, str] = gzip_snapshot(
                 db_file, folder / "state.sqlite3.gz", database.stat().st_size
@@ -129,11 +168,14 @@ def backup(state_file: Path, log_path: Path) -> Path:
                 "created_at": time.time(),
                 "source_database": str(state_file),
                 "source_log": str(log_path),
+                "source_files": str(files_dir or state_file.parent / "files"),
+                "attachments": len(attachments),
                 "messages": messages,
                 "log_bytes": log_bytes,
                 "sha256": {
                     "state.sqlite3.gz": db_hashes["sha256"],
                     "log.jsonl.gz": log_hashes["sha256"],
+                    **file_hashes,
                 },
                 "uncompressed_sha256": {
                     "state.sqlite3": db_hashes["uncompressed_sha256"],
@@ -149,15 +191,39 @@ def backup(state_file: Path, log_path: Path) -> Path:
 
 
 def main() -> None:
-    argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    ).parse_args()
+    )
+    parser.add_argument(
+        "--web-config",
+        type=Path,
+        help="back up standalone conversations instead of the bus",
+    )
+    args = parser.parse_args()
     os.umask(0o077)  # as the server does: mail is in these files
     try:
         values: dict[str, Any] = settings.load().get("server", {})
-        folder: Path = backup(
-            settings.state_dir(values) / "state.sqlite3", settings.log_file(values)
-        )
+        if args.web_config:
+            config_path = args.web_config.resolve()
+            web = tomllib.loads(config_path.read_text()).get("web", {})
+            state = (
+                config_path.parent
+                / Path(web.get("state_dir", ".local/conversations")).expanduser()
+            ).resolve()
+            file_root = (
+                (config_path.parent / Path(web["files_dir"]).expanduser()).resolve()
+                if web.get("files_dir")
+                else state / "files"
+            )
+            folder = backup(
+                state / "conversations.sqlite3", state / "log.jsonl", file_root
+            )
+        else:
+            folder = backup(
+                settings.state_dir(values) / "state.sqlite3",
+                settings.log_file(values),
+                settings.path(values["files_dir"]) if values.get("files_dir") else None,
+            )
     except (OSError, ValueError, sqlite3.Error) as e:
         raise SystemExit(f"backup failed: {type(e).__name__}: {e}") from e
     print(folder)

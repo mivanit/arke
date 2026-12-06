@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import fcntl
 import hmac
@@ -21,6 +22,7 @@ from fastapi.responses import JSONResponse, Response
 
 from .bus_execution import BusBusy, BusExecution
 from .execution import ExecutionContext
+from .files import CHUNK, Upload, file_id, filename, open_regular
 from .harnesses import Launch
 from .sessions import Conflict, Conversations
 from .webconfig import WebConfig
@@ -33,6 +35,7 @@ class Dashboard:
         self.server = server
         self.config = config
         self.conversations = conversations
+        self.file_uploads: dict[tuple[str, str], tuple[str, str, Upload]] = {}
         self.capabilities: dict[str, str] = {}
         self.epochs: dict[str, str] = {}
         self.applied: dict[str, tuple[int, int]] = {}
@@ -53,6 +56,9 @@ class Dashboard:
         self.protected_paths: tuple[Path, ...] = (
             self.bus_config.state_dir,
             self.bus_config.log_file,
+            server.settings.path(self.bus_config.values["files_dir"])
+            if self.bus_config.values.get("files_dir")
+            else self.bus_config.state_dir / "files",
             self.bus_config.assets_dir or server.ASSETS,
         )
         if token_file := self.bus_config.values.get("ntfy_token_file"):
@@ -318,6 +324,10 @@ class Dashboard:
                     "bus watcher did not stop; retaining its database lock"
                 )
         await self.execution.drain()
+        for _, _, upload in self.file_uploads.values():
+            with contextlib.suppress(OSError):
+                upload.close()
+        self.file_uploads.clear()
         try:
             with self.bus.change(messages_changed=False):
                 for agent in self.bus.agents.values():
@@ -446,6 +456,66 @@ class Dashboard:
         self, cid: str, tool: str, data: dict[str, Any]
     ) -> dict[str, Any] | list[Any]:
         sid = "managed-" + cid
+        if tool.startswith("file_"):
+            fid = file_id(data.get("id"))
+            store = self.bus.files
+            key = (cid, fid)
+            if tool == "file_read":
+                meta = store.get(fid, "bus", sid)
+                offset = data.get("offset", 0)
+                if type(offset) is not int or not 0 <= offset <= meta["size"]:
+                    raise ValueError("invalid file offset")
+                with open_regular(store.objects / fid) as stream:
+                    stream.seek(offset)
+                    chunk = stream.read(CHUNK)
+                return meta | {
+                    "data": base64.b64encode(chunk).decode(),
+                    "offset": offset,
+                }
+            if tool == "file_begin":
+                name = filename(data.get("name"))
+                if key in self.file_uploads:
+                    self.file_uploads.pop(key)[2].close()
+                # Release resources from retired executions; partial bytes remain.
+                for old, (token, _, upload) in list(self.file_uploads.items()):
+                    if self.capabilities.get(old[0]) != token:
+                        upload.close()
+                        del self.file_uploads[old]
+                if len(self.file_uploads) >= 4:
+                    raise ValueError("too many concurrent uploads")
+                self.file_uploads[key] = (self.capabilities[cid], name, store.begin())
+                return {"id": fid}
+            entry = self.file_uploads.get(key)
+            if entry is None or entry[0] != self.capabilities[cid]:
+                raise ValueError("restart this upload with file_begin")
+            _, name, upload = entry
+            if tool == "file_write":
+                try:
+                    if (
+                        type(data.get("offset")) is not int
+                        or data["offset"] != upload.size
+                    ):
+                        raise ValueError("unexpected upload offset; restart upload")
+                    encoded = data.get("data")
+                    if not isinstance(encoded, str) or len(encoded) > 4 * (
+                        (CHUNK + 2) // 3
+                    ):
+                        raise ValueError("file chunk too large")
+                    upload.write(base64.b64decode(encoded, validate=True))
+                    return {"offset": upload.size}
+                except (ValueError, OSError):
+                    try:
+                        upload.close()
+                    finally:
+                        del self.file_uploads[key]
+                    raise
+            if tool == "file_finish":
+                try:
+                    return store.finish(upload, fid, name, "bus", sid)
+                finally:
+                    del self.file_uploads[key]
+                    upload.close()
+            raise ValueError("unknown file tool")
         if tool == "list":
             return self.bus.roster(sid, "", global_scope=True)
         if tool == "send":
@@ -455,6 +525,7 @@ class Dashboard:
                     "to": data["to"],
                     "text": data["text"],
                     "request_id": data["request_id"],
+                    "attachments": data.get("attachments", []),
                     "via": "managed",
                 },
                 sid=sid,

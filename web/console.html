@@ -1683,7 +1683,7 @@ function msgLi(m, fresh) {
   const collapse = feedCollapses(m);
   return `<li class="msg${cls}${m.mode === "board" ? " board" : ""}${fresh ? " new" : ""}" data-id="${m.id}" ${band(m.from, m.to[0]?.name || "")}><time datetime="${new Date(m.ts * 1000).toISOString()}" tabindex="0" data-tip="${esc(where)}">${clock(m.ts)}</time>
       <div><div class="route">${m.from === "human" ? `<span class="who">${esc(m.author?.name || "human")}</span>` : agentLink(m.from, "who")}${m.fromAs ? ` <span class="sub" data-tip="sent before it was renamed">(as ${esc(m.fromAs)})</span>` : ""} → ${m.to.map(recipient).join(", ")}${m.mode === "board" ? ' <span class="board-tag">board</span>' : ""}</div>
-      ${txt(m.text, collapse)}</div></li>`;
+      ${txt(m.text, collapse)}${attachmentButtons(m)}</div></li>`;
 }
 // older messages: one page at a time below the oldest shown (the feed is newest first)
 const LOG_PAGE = 200;  // the server's default page
@@ -1710,6 +1710,20 @@ let lastReplyTo = new Map();
 let doneIds = (() => { try { const d = JSON.parse(pref("done", "[]")); return new Set(Array.isArray(d) ? d : []); } catch (e) { console.warn("bad saved done list", e); return new Set(); } })();
 const saveDone = () => setPref("done", JSON.stringify([...doneIds]));
 const repliedTo = m => (lastReplyTo.get(m.from) || 0) > m.id;
+function attachmentButtons(message) {
+  return (message.attachments || []).map(file => `<button type="button" class="btn" data-file-id="${esc(file.id)}" data-file-name="${esc(file.name)}">${esc(file.name)} · Download</button>`).join('');
+}
+document.addEventListener('click', async event => {
+  const button = event.target.closest('[data-file-id]'); if (!button) return;
+  const request = ArkeAuth.bindFetch(), credential = ArkeAuth.key();
+  try {
+    const response = await request('/files/' + encodeURIComponent(button.dataset.fileId));
+    if (!response.ok) throw new Error(`Download failed (${response.status})`);
+    const blob = await response.blob(); if (credential !== ArkeAuth.key()) return;
+    const url = URL.createObjectURL(blob), link = document.createElement('a');
+    link.href = url; link.download = button.dataset.fileName; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) { toast(error.message); }
+});
 function renderWaiting(mine) {
   mineLast = mine;
   lastReplyTo = new Map();
@@ -1729,7 +1743,7 @@ function renderInbox() {
     <div class="route">${agentLink(m.from, "who")} → <span class="you">you</span> ${open ? "" : `<span class="sub">${doneIds.has(m.id) ? "marked done" : "replied"}</span>`}
     <span class="acts"><button class="btn" type="button" data-reply="${esc(m.from)}" title="Open ${esc(m.from)} with the message box ready">reply</button>${open
       ? `<button class="btn" type="button" data-done="${m.id}" title="Mark handled without replying">done</button>` : doneIds.has(m.id) ? `<button class="btn" type="button" data-undone="${m.id}" title="Put it back on the unanswered list">undo</button>` : ""}</span></div>
-    ${txt(m.text)}</div></li>`;
+    ${txt(m.text)}${attachmentButtons(m)}</div></li>`;
   const open = toMe.filter(m => !repliedTo(m) && !doneIds.has(m.id));
   $("inbox-open").innerHTML = open.map(m => row(m, true)).join("") || `<li class="empty">Nothing waiting on you.</li>`;
   $("inbox-done").innerHTML = toMe.filter(m => !open.includes(m)).slice(0, 20).map(m => row(m, false)).join("") || `<li class="empty">None.</li>`;

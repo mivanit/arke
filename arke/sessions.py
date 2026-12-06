@@ -22,8 +22,9 @@ from typing import Any
 
 from .delegation import Delegation, validate_delegation
 from .execution import ExecutionContext
+from .files import Files, file_ids, image_type
 from .harnesses import Adapter, Event, Launch
-from .harnesses.base import native_data_paths, owner_native_paths
+from .harnesses.base import Turn, native_data_paths, owner_native_paths
 from .runner import Runner, validate_isolation
 
 INTERRUPT_TIMEOUT = 30.0
@@ -76,12 +77,14 @@ class Conversations:
         factory: Callable[[Launch, ExecutionContext], Adapter] = Runner,
         *,
         delegation: dict[str, Delegation] | None = None,
+        files_dir: Path | None = None,
         shared_profile: str | None = None,
         shared_profiles: tuple[str, ...] = (),
     ) -> None:
         validate_delegation(delegation or {}, profiles, shared_profile)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.state_paths = (
+            (files_dir or path.parent / "files").absolute(),
             path.resolve(),
             path.with_suffix(".lock").resolve(),
             Path(str(path) + "-wal").resolve(),
@@ -128,6 +131,7 @@ class Conversations:
                     PRIMARY KEY(parent_id, request_id)
                 );
             """)
+            self.files = Files(self.db, files_dir or path.parent / "files")
             with self.db:
                 columns = {
                     row[1]
@@ -140,6 +144,10 @@ class Conversations:
                 request_columns = {
                     r[1] for r in self.db.execute("PRAGMA table_info(requests)")
                 }
+                if "attachments" not in request_columns:
+                    self.db.execute(
+                        "ALTER TABLE requests ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'"
+                    )
                 if "actor" not in request_columns:
                     self.db.execute("ALTER TABLE requests ADD COLUMN actor TEXT")
                 if "archived" not in columns:
@@ -657,9 +665,15 @@ class Conversations:
                 for a in rt.approvals.values()
             ],
             "queue": [
-                dict(r) | {"actor": json.loads(r["actor"]) if r["actor"] else None}
+                dict(r)
+                | {
+                    "actor": json.loads(r["actor"]) if r["actor"] else None,
+                    "attachments": [
+                        self.files.get(fid, cid) for fid in json.loads(r["attachments"])
+                    ],
+                }
                 for r in self.db.execute(
-                    "SELECT id,text,status,origin,mode,actor FROM requests WHERE conversation=? AND status IN ('queued','held','starting','running','uncertain') ORDER BY seq",
+                    "SELECT id,text,status,origin,mode,actor,attachments FROM requests WHERE conversation=? AND status IN ('queued','held','starting','running','uncertain') ORDER BY seq",
                     (cid,),
                 )
             ],
@@ -703,13 +717,15 @@ class Conversations:
         target: str | None = None,
         origin: str = "human",
         actor: dict[str, str] | None = None,
+        attachments: list[str] | None = None,
     ) -> dict[str, Any]:
+        ids = file_ids(attachments if attachments is not None else [])
         if self.closed:
             raise Conflict("manager is stopping")
         self._row(cid)
         if (
             not isinstance(text, str)
-            or not text.strip()
+            or (not text.strip() and not ids)
             or len(text.encode()) > 100_000
         ):
             raise ValueError("message must contain 1 to 100000 UTF-8 bytes")
@@ -729,7 +745,12 @@ class Conversations:
             old_actor = json.loads(old["actor"]) if old["actor"] else None
             if (old_actor or {}).get("id") != (actor or {}).get("id"):
                 raise Conflict("request ID belongs to another sender")
-            if (old["text"], old["mode"], old["origin"]) != (text, mode, origin):
+            if (
+                old["text"],
+                old["mode"],
+                old["origin"],
+                json.loads(old["attachments"]),
+            ) != (text, mode, origin, ids):
                 raise Conflict("request ID was already used for different content")
             return {"id": request_id, "status": old["status"]}
         row = self._row(cid)
@@ -737,6 +758,8 @@ class Conversations:
             raise Conflict(
                 "conversation is archived; restore it before sending new messages"
             )
+        for fid in ids:
+            self.files.get(fid, cid, (actor or {}).get("id", "human"))
         rt = self._preflight(cid)
         if redirect and (
             row["paused"]
@@ -759,13 +782,14 @@ class Conversations:
         ):
             raise Conflict("queue is full; discard pending messages first")
         with self.db:
+            self.files.publish(ids)
             if redirect:
                 self.db.execute(
                     "UPDATE requests SET status='held' WHERE conversation=? AND status='queued'",
                     (cid,),
                 )
             self.db.execute(
-                "INSERT INTO requests(conversation,id,text,mode,origin,status,created,actor) VALUES (?,?,?,?,?,'queued',?,?)",
+                "INSERT INTO requests(conversation,id,text,mode,origin,status,created,actor,attachments) VALUES (?,?,?,?,?,'queued',?,?,?)",
                 (
                     cid,
                     request_id,
@@ -774,6 +798,7 @@ class Conversations:
                     origin,
                     time.time(),
                     json.dumps(actor) if actor else None,
+                    json.dumps(ids),
                 ),
             )
         # The commit above is the acceptance boundary. A later scheduling
@@ -1192,6 +1217,11 @@ class Conversations:
                 if job is None:
                     await rt.wake.wait()
                     continue
+                attached = self.files.materialize(json.loads(job["attachments"]), cid)
+                attached = [
+                    item | {"media_type": image_type(Path(item["path"]))}
+                    for item in attached
+                ]
                 rt.active, rt.started, rt.terminal = job["id"], False, False
                 rt.turn_done.clear()
                 rt.native_ready.clear()
@@ -1205,7 +1235,9 @@ class Conversations:
                 launch = self._launch(row)
                 if rt.adapter is None:
                     context = ExecutionContext(
-                        conversation_id=cid, on_failure=rt.wake.set
+                        conversation_id=cid,
+                        on_failure=rt.wake.set,
+                        attachment_view=self.files.view(cid),
                     )
                     rt.context = context
                     prepared = self.prepare_launch(cid, launch, context)
@@ -1259,6 +1291,14 @@ class Conversations:
                         "user",
                         {
                             "text": job["text"],
+                            "attachments": [
+                                {
+                                    k: v
+                                    for k, v in item.items()
+                                    if k not in ("path", "media_type")
+                                }
+                                for item in attached
+                            ],
                             "origin": job["origin"],
                             "actor": json.loads(job["actor"]) if job["actor"] else None,
                         },
@@ -1279,7 +1319,9 @@ class Conversations:
                         + "\n\n"
                         + prompt
                     )
-                async for event in rt.adapter.run(prompt):
+                async for event in rt.adapter.run(
+                    Turn(prompt, attached) if attached else prompt
+                ):
                     if event.kind == "started":
                         rt.started = True
                         rt.native_ready.set()

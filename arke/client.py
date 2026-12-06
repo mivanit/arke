@@ -10,6 +10,9 @@
                                        TO: agent name, human, /project/path, or *
                                        --board: post without interrupting anyone (projects only)
                                        --request-id ID: retry an uncertain send without creating a duplicate
+    arke file get ID DESTINATION        download an attachment to a new local file
+    arke send TO TEXT --attach PATH     attach a file (repeat for several; at most 10 MB each)
+    arke send TO TEXT --attachment ID   forward an existing attachment on this bus
     arke broadcast TEXT...             to every agent; rare, everyone-needs-this news only
     arke inbox [--wait SECONDS]        unread mail; --wait blocks until some arrives (at most 600 s)
     arke join|leave|subscribe|unsubscribe /PROJECT
@@ -493,12 +496,83 @@ def message_sender(message: dict[str, Any]) -> str:
     return sender
 
 
+def attachment_notice(message: dict[str, Any]) -> str:
+    return "".join(
+        "\n    Attachment: "
+        + json.dumps(item["name"], ensure_ascii=False)
+        + f" ({item['size']} bytes); retrieve with arke file get {item['id']} DESTINATION"
+        for item in message.get("attachments", [])
+    )
+
+
+def file_headers() -> dict[str, str]:
+    sid, helper = identity()
+    if helper:
+        raise BusError("helpers cannot transfer files; ask the parent agent")
+    if not sid and (harnesses() or os.environ.get("ARKE_AS") != "human"):
+        raise BusError("file transfer needs an agent identity or ARKE_AS=human")
+    return {"X-Agent-Session" if sid else "X-Agent-As": sid or "human"}
+
+
+def upload_file(path: Path, fid: str) -> dict[str, Any]:
+    import urllib.parse
+    import urllib.request
+
+    if __package__:
+        from .files import MAX_FILE_BYTES, open_regular
+    else:
+        from files import MAX_FILE_BYTES, open_regular
+    with open_regular(path) as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > MAX_FILE_BYTES:
+            raise BusError("file exceeds 10 MB")
+        headers = file_headers() | {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(size),
+        }
+        req = urllib.request.Request(
+            server()[0]
+            + "/files/"
+            + fid
+            + "?"
+            + urllib.parse.urlencode({"name": path.name}),
+            data=stream,
+            headers=headers,
+            method="POST",
+        )
+        with open_bus(req, 120) as response:
+            return json.load(response)
+
+
+def download_file(fid: str, destination: Path) -> None:
+    import urllib.request
+
+    if __package__:
+        from .files import CHUNK, MAX_FILE_BYTES, file_id
+    else:
+        from files import CHUNK, MAX_FILE_BYTES, file_id
+    file_id(fid)
+    meta = call("GET", "/files/" + fid + "/meta")
+    req = urllib.request.Request(server()[0] + "/files/" + fid, headers=file_headers())
+    digest = hashlib.sha256()
+    size = 0
+    with open_bus(req, 120) as response, destination.open("xb") as target:
+        while chunk := response.read(CHUNK):
+            size += len(chunk)
+            if size > MAX_FILE_BYTES:
+                raise BusError("download exceeds 10 MB; partial file retained")
+            target.write(chunk)
+            digest.update(chunk)
+    if size != meta["size"] or digest.hexdigest() != meta["sha256"]:
+        raise BusError("incomplete or changed download; partial file retained")
+
+
 def fmt(msgs: list[dict[str, Any]]) -> str:
     """Continuation lines are indented, as in hook mail, so a body can't pass for another message."""
     return "\n".join(
         f"[#{m['id']} {time.strftime('%H:%M', time.localtime(m['ts']))} {message_sender(m)} -> "
         f"{', '.join(t['name'] for t in m['to'])}{' (board)' if m['mode'] == 'board' else ''}] "
-        + printable("\n    ".join(m["text"].splitlines()))
+        + printable("\n    ".join((m["text"] + attachment_notice(m)).splitlines()))
         for m in msgs
     )
 
@@ -1062,7 +1136,20 @@ def flags(args: list[str]) -> tuple[list[str], dict[str, str]]:
 
 
 def main() -> None:
-    args, opts = flags(sys.argv[1:])
+    arguments = list(sys.argv[1:])
+    attached_paths: list[str] = []
+    attachment_ids: list[str] = []
+    for flag, selected in (
+        ("--attach", attached_paths),
+        ("--attachment", attachment_ids),
+    ):
+        while flag in arguments:
+            index = arguments.index(flag)
+            if index + 1 >= len(arguments):
+                raise SystemExit(f"arke: {flag} needs a value")
+            selected.append(arguments[index + 1])
+            del arguments[index : index + 2]
+    args, opts = flags(arguments)
     board: bool = "--board" in opts
     show_all: bool = "--all" in opts
     before: str = opts.get("--before", "")
@@ -1210,7 +1297,25 @@ def main() -> None:
                             "  ", " "
                         )
                     )
-            case ["send", to, *text] if text:
+            case ["file", "get", fid, destination]:
+                download_file(fid, Path(destination))
+                print(destination)
+            case ["send", to, *text] if text or attached_paths or attachment_ids:
+                if attached_paths:
+                    import uuid
+
+                    request_id = request_id or uuid.uuid4().hex
+                    print(
+                        f"Attachment send request ID: {request_id} (reuse --request-id on retry)",
+                        file=sys.stderr,
+                    )
+                    for index, path in enumerate(attached_paths):
+                        fid = hashlib.sha256(
+                            json.dumps(
+                                [server()[0], identity()[0], request_id, index]
+                            ).encode()
+                        ).hexdigest()[:32]
+                        attachment_ids.append(upload_file(Path(path), fid)["id"])
                 r: dict[str, Any] = call(
                     "POST",
                     "/send",
@@ -1219,6 +1324,7 @@ def main() -> None:
                         "text": " ".join(text),
                         "mode": "board" if board else "notify",
                         "request_id": request_id,
+                        "attachments": attachment_ids,
                     },
                 )
                 print(

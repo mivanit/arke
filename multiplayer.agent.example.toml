@@ -2,6 +2,7 @@
 # See MULTIPLAYER.md for setup and migration. Login to the native subscription
 # separately in the dedicated native_home; web tokens never reach the worker.
 [web]
+# files_dir = ".local/attachments"  # default: <state_dir>/files; may live on another disk
 host = "127.0.0.1"
 port = 7782
 allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]

@@ -14,7 +14,7 @@ from pathlib import Path
 from arke.delegation import Delegation
 from arke.execution import ExecutionContext
 from arke.harnesses import Event, Launch
-from arke.harnesses.base import subscription_environment
+from arke.harnesses.base import Turn, subscription_environment
 from arke.runner import Runner, validate_isolation
 from arke.webconfig import WebConfig
 from tests.subscription_web import serving
@@ -88,7 +88,7 @@ async def check(
             super().__init__(launch, context)
             workers.append(self)
 
-        async def run(self, text: str) -> AsyncIterator[Event]:
+        async def run(self, text: str | Turn) -> AsyncIterator[Event]:
             nonlocal turns
             turns += 1
             assert turns <= 4, "unexpected extra native turn; acceptance stopped"

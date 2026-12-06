@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from arke.harnesses import Event, Launch
+from arke.harnesses.base import Turn
 from tests import subscription_smoke as smoke
 
 
@@ -34,7 +35,8 @@ def test_smoke_requires_recall_after_fresh_adapter(
             self.opened.append(native_id)
             return native_id or "native-reference"
 
-        async def run(self, text: str) -> AsyncIterator[Event]:
+        async def run(self, text: str | Turn) -> AsyncIterator[Event]:
+            text = text.prompt() if isinstance(text, Turn) else text
             self.prompts.append(text)
             match = re.search(r"ARKE_[a-f0-9]{32}", text)
             if match:
@@ -84,7 +86,7 @@ def test_smoke_fails_on_unexpected_approval(
         async def open(self, native_id: str | None) -> str | None:
             return native_id
 
-        async def run(self, text: str) -> AsyncIterator[Event]:
+        async def run(self, text: str | Turn) -> AsyncIterator[Event]:
             yield Event("approval", {"request_id": "approval"})
             raise AssertionError("the smoke check should not continue after approval")
 

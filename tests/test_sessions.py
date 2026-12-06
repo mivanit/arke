@@ -13,6 +13,7 @@ import pytest
 
 from arke.execution import ExecutionContext
 from arke.harnesses import Event, Launch
+from arke.harnesses.base import Turn
 from arke.sessions import Conflict, Conversations
 
 
@@ -20,7 +21,7 @@ class FakeAdapter:
     def __init__(self, launch: Launch, context: ExecutionContext | None = None) -> None:
         self.launch = launch
         self.context = context if context is not None else ExecutionContext()
-        self.sent: list[str] = []
+        self.sent: list[str | Turn] = []
         self.events: asyncio.Queue[Event | Exception] = asyncio.Queue()
         self.interrupts = 0
         self.answers: list[tuple[str, dict[str, Any]]] = []
@@ -31,7 +32,7 @@ class FakeAdapter:
         self.opened.append(native_id)
         return native_id or "native-session"
 
-    async def run(self, text: str) -> AsyncIterator[Event]:
+    async def run(self, text: str | Turn) -> AsyncIterator[Event]:
         self.sent.append(text)
         yield Event("started")
         while True:

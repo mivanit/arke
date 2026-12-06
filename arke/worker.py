@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .harnesses import Adapter, Launch, adapter
-from .harnesses.base import SERVICE_MCP_SERVER
+from .harnesses.base import SERVICE_MCP_SERVER, Turn
 from .harnesses.events import READ_BATCH
 from .wire import MAX_FRAME, PipeWriter, encode_frame
 
@@ -87,7 +87,7 @@ async def serve() -> None:
         writer.close()
         await writer.wait_closed()
 
-    async def run(text: str) -> None:
+    async def run(text: str | Turn) -> None:
         nonlocal turn_finished
         assert native is not None
         try:
@@ -169,7 +169,13 @@ async def serve() -> None:
                         raise RuntimeError("a turn is already running")
                     await turn
                 turn_finished = False
-                turn = asyncio.create_task(run(params["text"]))
+                turn = asyncio.create_task(
+                    run(
+                        Turn(params["text"], params["files"])
+                        if params.get("files")
+                        else params["text"]
+                    )
+                )
             elif method == "interrupt":
                 await native.interrupt()
             elif method == "respond":

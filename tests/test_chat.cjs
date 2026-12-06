@@ -37,6 +37,38 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     assert.equal(result.calls.length, 1);
     assert.equal(result.calls[0][1].interrupt, true); assert.equal(result.calls[0][1].target, 'turn-1');
     assert.ok(result.calls[0][1].request_id);
+    const files = await page.evaluate(async () => {
+      const component = document.querySelector('arke-chat'), uploads = [], sends = [];
+      let fail = true;
+      const request = async (path, options) => {
+        if (path.includes('/files/')) {
+          uploads.push([path, options.headers['Content-Type'], await options.body.text()]);
+          if (fail) { fail = false; throw new Error('response lost'); }
+          return { id: path.split('/files/')[1].split('?')[0], name: 'note.txt', size: 5 };
+        }
+        sends.push(JSON.parse(options.body)); return {};
+      };
+      await component.open({ id: 'attachments', request, owner: true });
+      await component.addFiles([new File(['hello'], 'note.txt')]);
+      const blocked = component.$('send').disabled && component.failedUploads.length === 1;
+      await component.addFiles([], [...component.failedUploads]);
+      const ready = !component.$('send').disabled && component.attachments.length === 1;
+      await component.send();
+      const cleared = component.attachments.length === 0;
+      let complete;
+      const pending = new Promise(resolve => { complete = resolve; });
+      await component.open({ id: 'old-upload', request: () => pending, owner: true });
+      const upload = component.addFiles([new File(['hello'], 'note.txt')]);
+      await component.open({ id: 'new-upload', request, owner: true });
+      complete({ id: 'f'.repeat(32), name: 'private.txt', size: 5 }); await upload;
+      return { uploads, sends, blocked, ready, cleared, isolated: component.attachments.length === 0 };
+    });
+    assert.ok(files.blocked && files.ready && files.cleared && files.isolated);
+    assert.equal(files.uploads[0][0], files.uploads[1][0]);
+    assert.equal(files.uploads[0][1], 'application/octet-stream');
+    assert.equal(files.uploads[0][2], 'hello');
+    assert.equal(files.sends[0].text, '');
+    assert.equal(files.sends[0].attachments.length, 1);
     const execution = await page.evaluate(async () => {
       const component = document.querySelector('arke-chat');
       const snapshot = { ...component.snapshot, runner: 'container', shell_command: 'docker exec -it --workdir /workspace arke-worker-fixture /bin/bash', abilities: { shell: true } };

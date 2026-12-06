@@ -8,6 +8,7 @@ import json
 import shutil
 import uuid
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import (
@@ -30,6 +31,7 @@ from .base import (
     Event,
     Launch,
     SubscriptionRequired,
+    Turn,
     native_reference,
     subscription_environment,
 )
@@ -258,11 +260,42 @@ class Claude:
         except Exception as exc:  # noqa: BLE001 — forward reader failures to the turn owner
             self.events.fail(exc)
 
-    async def run(self, text: str) -> AsyncIterator[Event]:
+    async def run(self, text: str | Turn) -> AsyncIterator[Event]:
         assert self.client is not None
         if self.events.failure is not None:
             raise self.events.failure
-        await self.client.query(text)
+        if isinstance(text, Turn):
+            import base64
+
+            blocks: list[dict[str, Any]] = [{"type": "text", "text": text.prompt()}]
+            for item in text.files:
+                if (
+                    item.get("media_type")
+                    and Path(item["path"]).stat().st_size <= 5_000_000
+                ):
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": item["media_type"],
+                                "data": base64.b64encode(
+                                    Path(item["path"]).read_bytes()
+                                ).decode(),
+                            },
+                        }
+                    )
+
+            async def messages() -> AsyncIterator[dict[str, Any]]:
+                yield {
+                    "type": "user",
+                    "message": {"role": "user", "content": blocks},
+                    "parent_tool_use_id": None,
+                }
+
+            await self.client.query(messages())
+        else:
+            await self.client.query(text)
         yield Event("started")
         self.receiver = asyncio.create_task(self._receive())
         try:

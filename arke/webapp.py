@@ -6,16 +6,27 @@ import argparse
 import asyncio
 import hmac
 import json
+import re
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from .access import Access, Principal
 from .execution import ExecutionContext
+from .files import (
+    CHUNK,
+    MAX_FILE_BYTES,
+    FileTooLarge,
+    file_id,
+    filename,
+    image_type,
+    open_regular,
+)
 from .harnesses import Adapter, Launch
 from .harnesses.base import native_data_paths, owner_native_paths
 from .runner import Runner, validate_isolation
@@ -103,18 +114,28 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
         native_data_paths(launch)  # reject unused/misleading execution configuration
     for name in config.shared_profiles:
         validate_isolation(
-            config.profiles[name], (config.state, *config.protected_paths)
+            config.profiles[name],
+            (
+                config.state,
+                config.files_dir or config.state / "files",
+                *config.protected_paths,
+            ),
         )
     if config.chat_key:
         assert shared_launch is not None
         validate_isolation(
             shared_launch,
-            (config.state, *config.protected_paths),
+            (
+                config.state,
+                config.files_dir or config.state / "files",
+                *config.protected_paths,
+            ),
         )
     manager = Conversations(
         config.state / "conversations.sqlite3",
         config.profiles,
         app.state.factory,
+        files_dir=config.files_dir,
         delegation=config.delegation,
         shared_profile=config.shared_profile,
         shared_profiles=config.shared_profiles,
@@ -127,7 +148,7 @@ async def service_lifespan(app: FastAPI) -> AsyncGenerator[None]:
     try:
         if config.named_users:
             app.state.access = Access(config.state / "access.sqlite3")
-        protected = (config.state, *config.protected_paths)
+        protected = (config.state, manager.files.root, *config.protected_paths)
         if config.dashboard:
             from .dashboard import Dashboard
 
@@ -229,7 +250,10 @@ def create_app(
                 status_code=403,
             )
         # Bound bodies before parsing JSON. Streaming chunked uploads are bounded too.
-        if request.method not in ("GET", "HEAD"):
+        binary_upload = request.method == "POST" and re.search(
+            r"/(?:api/conversations/[^/]+/files|files)/[a-f0-9]{32}$", request.url.path
+        )
+        if request.method not in ("GET", "HEAD") and not binary_upload:
             if (
                 request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 != "application/json"
@@ -258,6 +282,10 @@ def create_app(
     @app.exception_handler(Conflict)
     async def conflict(request: Request, exc: Conflict) -> Response:
         return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.exception_handler(FileTooLarge)
+    async def oversized(request: Request, exc: FileTooLarge) -> Response:
+        return JSONResponse({"error": str(exc)}, status_code=413)
 
     @app.exception_handler(ValueError)
     async def invalid(request: Request, exc: ValueError) -> Response:
@@ -542,6 +570,104 @@ def create_app(
             headers={"X-Accel-Buffering": "no"},
         )
 
+    active_uploads = 0
+
+    async def receive_file(
+        request: Request,
+        store: Any,
+        fid: str,
+        scope: str,
+        owner: str,
+        authorize: Callable[[], Any],
+        lock: Any = None,
+    ) -> dict[str, Any]:
+        nonlocal active_uploads
+        file_id(fid)
+        name = filename(request.query_params.get("name", ""))
+        if (
+            request.headers.get("content-type", "").split(";", 1)[0]
+            != "application/octet-stream"
+        ):
+            raise HTTPException(415, "use application/octet-stream")
+        length = request.headers.get("content-length")
+        if length is not None and not 0 <= int(length) <= MAX_FILE_BYTES:
+            raise HTTPException(413, "file exceeds 10 MB")
+        if active_uploads >= 4:
+            raise HTTPException(429, "too many concurrent uploads")
+        active_uploads += 1
+        upload = None
+        try:
+            upload = store.begin()
+            async with asyncio.timeout(120):
+                async for chunk in request.stream():
+                    upload.write(chunk)
+            if length is not None and upload.size != int(length):
+                raise HTTPException(400, "incomplete upload; retry with the same ID")
+            authorize()  # credentials/permissions may have changed during transfer
+            with lock if lock is not None else nullcontext():
+                return store.finish(upload, fid, name, scope, owner)
+        except TimeoutError:
+            raise HTTPException(
+                408, "upload timed out; retry with the same ID"
+            ) from None
+        except OSError:
+            raise HTTPException(
+                503,
+                "attachment storage unavailable; check disk space and permissions, then retry with the same ID",
+            ) from None
+        finally:
+            active_uploads -= 1
+            if upload is not None:
+                with suppress(OSError):
+                    upload.close()
+
+    def download_file(
+        store: Any, meta: dict[str, Any], preview: bool = False
+    ) -> Response:
+        path = store.objects / meta["id"]
+        media = image_type(path) if preview else None
+
+        def chunks() -> Any:
+            with open_regular(path) as stream:
+                while chunk := stream.read(CHUNK):
+                    yield chunk
+
+        return StreamingResponse(
+            chunks(),
+            media_type=media or "application/octet-stream",
+            headers={
+                "Content-Disposition": ("inline" if media else "attachment")
+                + "; filename*=UTF-8''"
+                + quote(meta["name"], safe=""),
+                "Content-Length": str(meta["size"]),
+            },
+        )
+
+    @app.post("/api/conversations/{cid}/files/{fid}")
+    async def upload_file(cid: str, fid: str, request: Request) -> dict[str, Any]:
+        def authorize() -> str | Principal:
+            access = role(request, cid=cid, permission="arke.chat.send")
+            if app.state.conversations._row(cid)["archived"]:
+                raise HTTPException(409, "conversation is archived")
+            return access
+
+        access = authorize()
+        return await receive_file(
+            request,
+            app.state.conversations.files,
+            fid,
+            cid,
+            (actor(access) or {}).get("id", "human"),
+            authorize,
+        )
+
+    @app.get("/api/conversations/{cid}/files/{fid}")
+    async def get_file(cid: str, fid: str, request: Request) -> Response:
+        access = role(request, cid=cid)
+        store = app.state.conversations.files
+        meta = store.get(fid, cid, (actor(access) or {}).get("id", "human"))
+        return download_file(store, meta, request.query_params.get("preview") == "1")
+
     @app.post("/api/conversations/{cid}/messages")
     async def submit(cid: str, request: Request) -> dict[str, Any]:
         access = role(request, cid=cid, permission="arke.chat.send")
@@ -549,7 +675,7 @@ def create_app(
         if config.named_users and data.get("interrupt"):
             role(request, cid=cid, permission="arke.agent.interrupt")
         if (
-            set(data) - {"request_id", "text", "interrupt", "target"}
+            set(data) - {"request_id", "text", "interrupt", "target", "attachments"}
             or type(data.get("interrupt", False)) is not bool
         ):
             raise ValueError("invalid message fields")
@@ -560,6 +686,7 @@ def create_app(
             redirect=data.get("interrupt", False),
             target=data.get("target"),
             actor=actor(access),
+            attachments=data.get("attachments", []),
         )
 
     def control_response(
@@ -794,6 +921,85 @@ def create_app(
                 )
 
         return await dashboard.execution.call(send)
+
+    @app.get("/api/project-files/{fid}")
+    async def project_file(fid: str, project: str, request: Request) -> Response:
+        access = role(request, owner=True, permission="arke.project.read")
+        dashboard = app.state.dashboard
+        if dashboard is None:
+            raise HTTPException(404)
+        with dashboard.bus.cond:
+            if project not in dashboard.bus.declared_projects or not any(
+                any(
+                    t["kind"] == "project" and t["name"] == project
+                    for t in message["to"]
+                )
+                and any(item["id"] == fid for item in message.get("attachments", []))
+                for message in dashboard.bus.messages
+            ):
+                raise HTTPException(404)
+            meta = dashboard.bus.files.get(
+                fid,
+                "bus",
+                "user:" + access.id if isinstance(access, Principal) else "human",
+            )
+        return download_file(dashboard.bus.files, meta)
+
+    def bus_file_access(request: Request) -> tuple[Any, str]:
+        dashboard = app.state.dashboard
+        if dashboard is None:
+            raise HTTPException(404)
+        if request.headers.get("X-Agent-Helper"):
+            raise HTTPException(403, "helpers cannot transfer files")
+        supplied = request.headers.getlist("authorization")
+        machine = bool(
+            dashboard.bus_key
+            and len(supplied) == 1
+            and hmac.compare_digest(
+                supplied[0].encode(), ("Bearer " + dashboard.bus_key).encode()
+            )
+        )
+        if machine:
+            owner = request.headers.get("X-Agent-Session") or "human"
+        elif config.named_users:
+            principal = identity(request)
+            for permission in (
+                "arke.dashboard.read",
+                "arke.chat.private",
+                "arke.project.send"
+                if request.method == "POST"
+                else "arke.project.read",
+            ):
+                if not principal.allows(permission):
+                    raise HTTPException(403, "permission required: " + permission)
+            owner = "user:" + principal.id
+        else:
+            role(request, owner=True)
+            owner = "human"
+        return dashboard.bus, owner
+
+    @app.post("/files/{fid}")
+    async def bus_upload(fid: str, request: Request) -> dict[str, Any]:
+        bus, owner = bus_file_access(request)
+        return await receive_file(
+            request,
+            bus.files,
+            fid,
+            "bus",
+            owner,
+            lambda: bus_file_access(request),
+            bus.cond,
+        )
+
+    @app.get("/files/{fid}")
+    @app.get("/files/{fid}/meta")
+    async def bus_download(fid: str, request: Request) -> Response:
+        bus, owner = bus_file_access(request)
+        with bus.cond:
+            meta = bus.files.get(fid, "bus", owner)
+        if request.url.path.endswith("/meta"):
+            return JSONResponse(meta)
+        return download_file(bus.files, meta)
 
     @app.api_route("/{path:path}", methods=["GET", "POST"])
     async def legacy(path: str, request: Request) -> Response:

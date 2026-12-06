@@ -123,7 +123,21 @@ class ArkeProjects extends HTMLElement {
       const article = document.createElement('article'), author = document.createElement('strong'), text = document.createElement('p'), time = document.createElement('time');
       author.textContent = m.author ? (m.author.id === this.user?.id ? 'You' : m.author.name) : m.from === 'human' ? 'Legacy human' : m.from;
       text.textContent = m.text; time.textContent = new Date(m.ts * 1000).toLocaleString();
-      article.append(author, text, time); return article;
+      article.append(author, text, time);
+      for (const file of m.attachments || []) {
+        const button = document.createElement('button'); button.textContent = file.name + ' · Download'; article.append(button);
+        button.onclick = async () => {
+          const generation = this.generation, request = this.request, project = this.project;
+          try {
+            const response = await request('/api/project-files/' + file.id + '?project=' + encodeURIComponent(project), { stream: true });
+            const blob = await response.blob();
+            if (generation !== this.generation) return;
+            const url = URL.createObjectURL(blob), link = document.createElement('a');
+            link.href = url; link.download = file.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+          } catch (error) { if (generation === this.generation) this.error(error, false); }
+        };
+      }
+      return article;
     }));
     if (older) feed.scrollTop = Math.max(0, top + feed.scrollHeight - height);
     else if (atEnd) feed.scrollTop = feed.scrollHeight;

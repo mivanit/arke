@@ -29,7 +29,7 @@ const ArkeAuth = (() => {
     return async (path, options = {}) => {
       const { stream, ...init } = options, headers = new Headers(init.headers);
       headers.set('Authorization', 'Bearer ' + candidate);
-      if (init.body) headers.set('Content-Type', 'application/json');
+      if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
       const response = await fetch(path, { ...init, headers, mode: 'same-origin', credentials: 'omit', redirect: 'error' });
       if (!response.ok) {
         let data = {}; try { data = await response.json(); } catch { /* status is enough */ }

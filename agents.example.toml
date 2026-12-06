@@ -1,5 +1,6 @@
 # Paths are relative to this file. This app does not load the bus unless dashboard=true.
 [web]
+# files_dir = ".local/attachments"  # default: <state_dir>/files; may live on another disk
 host = "127.0.0.1"
 port = 7780
 state_dir = ".local/conversations"

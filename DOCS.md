@@ -649,3 +649,46 @@ read its notifications.
 ## License
 
 Copyright (C) 2026 Michael Ivanitskiy. GPL-3.0-only; see [LICENSE](LICENSE). The downloaded files keep their own licenses: Three.js MIT, highlight.js BSD-3-Clause.
+
+## Message attachments
+
+```bash
+arke send other-agent "Please inspect this" --attach ./screenshot.png
+arke send /project "" --attach ./report.pdf --request-id report-2026-12
+arke file get FILE_ID ./received-report.pdf
+arke send another-agent "Forwarding this" --attachment FILE_ID
+```
+
+Files are limited to 10 MB (10,000,000 bytes) each and ten files per message. File-only
+messages are allowed. `--attach` uploads a snapshot of a local regular file; later local
+edits do not change the attachment. Keep the printed request ID for an exact retry.
+`--attachment` forwards an already accessible file on the configured bus. Downloads
+verify size and SHA-256 and refuse to overwrite destinations; incomplete downloads remain
+for inspection. Hooks and inboxes include attachment IDs and retrieval commands. Managed
+agents use `arke_upload`, `arke_send(..., attachments=[...])`, and `arke_download` through
+their existing scoped MCP connection. They do not receive broad bus credentials.
+
+The existing HTTP server handles binary transfers at `/files/ID` and metadata at
+`/files/ID/meta`. Upload using POST with raw bytes, `application/octet-stream`, a
+Content-Length, and a URL-encoded `name` query parameter. Choose a stable 32-character
+lowercase hexadecimal ID. Bus authentication, host/origin validation, and helper
+restrictions also apply to these endpoints. Original filenames are metadata, never paths.
+Uploads become readable by authorized bus clients when attached to a message. Named
+project-chat readers retrieve attachments through `/api/project-files/ID?project=...`,
+which checks that the file was shared in that project. The legacy unauthenticated bus
+still trusts its network clients; file IDs are not a replacement for authentication.
+
+Storage defaults to `<server.state_dir>/files`. Override `[server].files_dir` to keep
+uploads on another disk (bus configuration paths remain relative to the clone). The bus
+and standalone conversation service have separate stores. Original files stay in
+`objects/`; `temporary/` contains interrupted transfers and `views/` contains derived
+worker copies. There is no automatic deletion, including abandoned uploads, and no total
+storage quota. Monitor free space. Moving storage requires stopping the owning service,
+moving its files directory, and updating configuration; retain the matching database.
+
+`maintain.py` now backs up every cataloged upload as `files/objects/ID`, verifies its
+checksum, and records it in the existing manifest. A missing/corrupt file fails the
+backup rather than reporting a complete snapshot. Restore these objects under the
+configured files directory together with the database while the service is stopped.
+Interrupted partials and rebuildable views are not included. Preserve mode 0700 on file
+directories; access keys and configuration still need a separate backup.

@@ -140,6 +140,12 @@ class Store:
                 "INSERT OR REPLACE INTO meta VALUES (?, ?)", changed_meta
             )
             self.db.executemany("INSERT OR REPLACE INTO messages VALUES (?, ?)", added)
+            for mid, _ in added:
+                for attached in messages[mid].get("attachments", []):
+                    self.db.execute(
+                        "UPDATE attachments SET published=1 WHERE id=?",
+                        (attached["id"],),
+                    )
             self.db.executemany("DELETE FROM agents WHERE sid=?", removed_agents)
             self.db.executemany("DELETE FROM messages WHERE id=?", removed_messages)
             self.db.commit()  # synchronous=FULL: success waits for the WAL to reach disk
@@ -164,7 +170,7 @@ def backup(source_path: Path, target: Path) -> None:
     ):
         # Pin one WAL snapshot so continuous hooks cannot restart the copy indefinitely.
         source.execute("BEGIN")
-        source.execute("SELECT value FROM meta WHERE key='next_id'").fetchone()
+        source.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
         source.backup(dest, pages=128, sleep=0.01)
         source.rollback()
         dest.execute("PRAGMA journal_mode=DELETE")

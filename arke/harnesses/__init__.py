@@ -1,8 +1,8 @@
 """Native harness adapters; no web server or bus required."""
 
-from .base import Adapter, Event, Launch, SubscriptionRequired
+from .base import Adapter, Event, Launch, SubscriptionRequired, Turn
 
-__all__ = ["Adapter", "Event", "Launch", "SubscriptionRequired", "adapter"]
+__all__ = ["Adapter", "Event", "Launch", "SubscriptionRequired", "Turn", "adapter"]
 
 
 def adapter(

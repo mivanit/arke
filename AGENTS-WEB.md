@@ -703,3 +703,60 @@ The parent stays paused while its child sends mail, avoiding an unintended extra
 turn. Browser owner elevation and ordinary tool approvals use the production UI.
 Unexpected extra turns fail instead of retrying. This check consumes subscription
 capacity and is never part of pytest, Make's ordinary checks, or CI.
+
+## Attachments
+
+The reusable chat supports file selection and pasting images, including file-only messages.
+Each file is limited to **10 MB (10,000,000 bytes)**; a message accepts up to ten files.
+Uploads finish before the message is sent. Retry an uncertain upload or send using the
+same ID. Removing a file from a draft only detaches it; Arke never automatically deletes
+completed uploads, abandoned uploads, or partial transfers. There is no total storage quota;
+monitor free space. A full disk rejects writes rather than evicting retained attachments.
+
+Original files live at `<web.state_dir>/files/objects/<file-id>`. Set `[web].files_dir`
+to use a different disk; paths in a web configuration are relative to that configuration.
+Arke creates private directories owned by the service user. An existing files directory
+must have mode 0700. Stop the service before moving the entire files directory and
+updating its configuration. Keep its existing database with it: IDs and ownership are
+recorded in the database, not inferred from filenames.
+
+Uploads are private to their sender and conversation until attached to an accepted
+message. After acceptance, readers of that conversation can download them. The browser
+fetches files with its normal authentication; access keys never appear in file URLs.
+Downloads are inert attachments. Only validated, single-frame PNG, JPEG, and WebP files
+(up to 16 million pixels and 8,000 pixels per side) get image previews/native image input. Unsupported or malformed
+images remain ordinary files. The optional web installation includes Pillow for validation.
+
+When a turn is dispatched, its files are copied into a private, read-only agent view.
+Codex receives local image input and Claude receives image blocks; both also receive the
+actual file paths. Generic files are supplied as paths. Claude images above 5 MB are
+supplied as files rather than embedded image blocks. A container sees its conversation's
+view at `/mnt/arke/attachments`, read-only; it cannot see other conversations or originals.
+An owner-local process is trusted and runs as the service user. These mounts do not prevent
+agents from copying content into their workspace or retaining it in native history.
+Rebuild worker images when deploying the updated supervisor and worker protocol.
+
+Custom frontends use `POST /api/conversations/{cid}/files/{id}?name=FILENAME`
+with `Content-Type: application/octet-stream` and raw file bytes; choose 32 lowercase hex
+characters for `id`. Exact retries return the existing metadata; different bytes or metadata
+under the same ID are rejected. Submit the ordered IDs in `attachments` alongside the
+usual `/messages` request. Download with `GET /api/conversations/{cid}/files/{id}`;
+`?preview=1` permits validated raster previews. IDs are scoped to this service, not global.
+
+Back up standalone conversations with:
+
+```bash
+python -m arke.maintain --web-config agents.example.toml
+```
+
+The snapshot includes every completed upload recorded in the database, including unsent
+files, under `files/objects/`, with checksums in the manifest. Interrupted partials and
+rebuildable agent views are excluded. Restore while stopped: restore the database archive
+as `conversations.sqlite3`, with no old WAL/SHM files beside it, and restore `files/objects`
+under the configured files directory. Preserve private directory permissions. Restore keys
+and configuration separately. Recovered conversations remain paused.
+
+Bus attachments use the same storage code but belong to the bus and its access rules.
+Sharing a private chat file to the bus requires an explicit download and upload; it is
+never automatically exposed. Native terminal attachment and Claude Remote Control are
+separate features and are not enabled by file uploads.

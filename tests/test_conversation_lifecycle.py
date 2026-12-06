@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from arke.execution import ExecutionContext
 from arke.harnesses import Event, Launch
+from arke.harnesses.base import Turn
 from arke.sessions import Conflict, Conversations
 from arke.webapp import create_app
 from tests.test_conversation_web import CHAT, OWNER, config
@@ -121,7 +122,7 @@ def test_stop_now_before_native_ack_never_replays(
 
     async def scenario() -> None:
         class LateAck(FakeAdapter):
-            async def run(self, text: str) -> AsyncIterator[Event]:
+            async def run(self, text: str | Turn) -> AsyncIterator[Event]:
                 self.sent.append(text)
                 while True:
                     event = await self.events.get()

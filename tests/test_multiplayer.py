@@ -18,6 +18,7 @@ from starlette.routing import Route
 from arke.access import Access, Principal, validate_rules
 from arke.execution import ExecutionContext
 from arke.harnesses import Event, Launch
+from arke.harnesses.base import Turn
 from arke.runner import Runner
 from arke.sessions import Conversations
 from arke.webapp import create_app
@@ -41,7 +42,7 @@ def test_shared_checkout_concurrency_and_shell_visibility(tmp_path: Path) -> Non
         async def open(self, native_id: str | None) -> str:
             return await self.fake.open(native_id)
 
-        async def run(self, text: str) -> AsyncIterator[Event]:
+        async def run(self, text: str | Turn) -> AsyncIterator[Event]:
             async for event in self.fake.run(text):
                 yield event
 
@@ -487,9 +488,11 @@ def test_named_turn_authorship_is_not_tool_authority(tmp_path: Path) -> None:
             manager.submit(cid, "one", "hello", actor={"id": "alice", "name": "Alice"})
             manager.submit(cid, "two", "world", actor={"id": "bob", "name": "Bob"})
             await until(lambda: len(fake.sent) == 1)
+            assert isinstance(fake.sent[0], str)
             assert "Alice" in fake.sent[0] and fake.sent[0].endswith("hello")
             fake.finish()
             await until(lambda: len(fake.sent) == 2)
+            assert isinstance(fake.sent[1], str)
             assert "Bob" in fake.sent[1] and fake.sent[1].endswith("world")
             # Human authority is not attached to a native execution context.
             assert not hasattr(fake.context, "principal")
