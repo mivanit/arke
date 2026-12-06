@@ -114,7 +114,9 @@ async def serve() -> None:
             result: Any = None
             if closing:
                 raise RuntimeError("worker is stopping")
-            if method == "open":
+            if method == "capabilities":
+                result = ["attachments"]
+            elif method == "open":
                 if native is not None:
                     raise RuntimeError("worker already opened")
                 launch = Launch(

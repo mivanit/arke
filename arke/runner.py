@@ -330,6 +330,17 @@ class Runner:
         if self.events.failure is not None:
             raise self.events.failure
         if isinstance(text, Turn):
+            try:
+                async with asyncio.timeout(30):
+                    capabilities = await self._call("capabilities", {})
+            except RuntimeError:
+                capabilities = None  # Older workers have no capability operation.
+            if not isinstance(capabilities, list) or "attachments" not in capabilities:
+                raise RuntimeError(
+                    "This worker does not support attachments. Rebuild the worker "
+                    "image (or update its Arke installation) and restart the agent. "
+                    "The attachment turn was not submitted to the native agent."
+                )
             files = [
                 item
                 | {

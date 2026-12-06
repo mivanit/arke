@@ -35,7 +35,7 @@ class Dashboard:
         self.server = server
         self.config = config
         self.conversations = conversations
-        self.file_uploads: dict[tuple[str, str], tuple[str, str, Upload]] = {}
+        self.file_uploads: dict[tuple[str, str], tuple[str, str, Upload, float]] = {}
         self.capabilities: dict[str, str] = {}
         self.epochs: dict[str, str] = {}
         self.applied: dict[str, tuple[int, int]] = {}
@@ -271,6 +271,9 @@ class Dashboard:
         self.resumes[cid] = resume
 
     async def sync_agents(self) -> None:
+        # The poller's sleep may finish after conversation shutdown closes its DB.
+        if self.stop_event.is_set():
+            return
         for row in self.conversations.list_conversations(include_archived=True):
             cid = row["id"]
             try:
@@ -324,7 +327,7 @@ class Dashboard:
                     "bus watcher did not stop; retaining its database lock"
                 )
         await self.execution.drain()
-        for _, _, upload in self.file_uploads.values():
+        for _, _, upload, _ in self.file_uploads.values():
             with contextlib.suppress(OSError):
                 upload.close()
         self.file_uploads.clear()
@@ -460,6 +463,19 @@ class Dashboard:
             fid = file_id(data.get("id"))
             store = self.bus.files
             key = (cid, fid)
+            # Retained bytes do not need a live transfer slot. Also recover from
+            # clients that disappear without sending file_abort.
+            now = time.monotonic()
+            for old, (token, _, upload, deadline) in list(self.file_uploads.items()):
+                if self.capabilities.get(old[0]) != token or now >= deadline:
+                    del self.file_uploads[old]
+                    with contextlib.suppress(OSError):
+                        upload.close()
+            if tool == "file_abort":
+                entry = self.file_uploads.pop(key, None)
+                if entry is not None:
+                    entry[2].close()
+                return {}
             if tool == "file_read":
                 meta = store.get(fid, "bus", sid)
                 offset = data.get("offset", 0)
@@ -476,19 +492,19 @@ class Dashboard:
                 name = filename(data.get("name"))
                 if key in self.file_uploads:
                     self.file_uploads.pop(key)[2].close()
-                # Release resources from retired executions; partial bytes remain.
-                for old, (token, _, upload) in list(self.file_uploads.items()):
-                    if self.capabilities.get(old[0]) != token:
-                        upload.close()
-                        del self.file_uploads[old]
                 if len(self.file_uploads) >= 4:
                     raise ValueError("too many concurrent uploads")
-                self.file_uploads[key] = (self.capabilities[cid], name, store.begin())
+                self.file_uploads[key] = (
+                    self.capabilities[cid],
+                    name,
+                    store.begin(),
+                    now + 120,
+                )
                 return {"id": fid}
             entry = self.file_uploads.get(key)
             if entry is None or entry[0] != self.capabilities[cid]:
                 raise ValueError("restart this upload with file_begin")
-            _, name, upload = entry
+            _, name, upload, _ = entry
             if tool == "file_write":
                 try:
                     if (

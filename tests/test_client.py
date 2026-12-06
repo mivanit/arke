@@ -754,6 +754,73 @@ _GIT: Callable[..., str | None] = client.git
 _CALL: Callable[..., Any] = client.call
 
 
+@pytest.mark.parametrize("change", ["delete", "modify"])
+def test_attachment_send_retry_uses_uploaded_ids(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], change: str
+) -> None:
+    source = tmp_path / "note with spaces.txt"
+    source.write_text("original")
+    sent = []
+
+    def accepted_but_lost(method: str, path: str, data: dict[str, Any]) -> Any:
+        sent.append(data)
+        raise client.Down("response lost")
+
+    def upload(path: Path, fid: str) -> dict[str, Any]:
+        assert path.read_text() == "original"
+        return {"id": fid}
+
+    forwarded_id = "a" * 32
+    with (
+        patch.object(
+            client.sys,
+            "argv",
+            [
+                "arke",
+                "send",
+                "bob",
+                "see 'this' $file",
+                "--attach",
+                str(source),
+                "--attachment",
+                forwarded_id,
+                "--board",
+                "--request-id",
+                "retry-files",
+            ],
+        ),
+        patch.object(client, "identity", return_value=("sender", "")),
+        patch.object(client, "server", return_value=("http://bus.test", "test")),
+        patch.object(client, "upload_file", side_effect=upload),
+        patch.object(client, "call", side_effect=accepted_but_lost),
+        pytest.raises(SystemExit),
+    ):
+        client.main()
+    output = capsys.readouterr().err
+    retry = shlex.split(
+        next(line for line in output.splitlines() if line.startswith("arke send "))
+    )
+    if change == "delete":
+        source.unlink()
+    else:
+        source.write_text("different")
+    with (
+        patch.object(client.sys, "argv", retry),
+        patch.object(
+            client,
+            "upload_file",
+            side_effect=AssertionError("retry must not reopen the source"),
+        ),
+        patch.object(
+            client, "call", return_value={"id": 42, "reach": ["bob"], "mode": "board"}
+        ) as call,
+    ):
+        client.main()
+    assert call.call_args.args == ("POST", "/send", sent[0])
+    assert sent[0]["attachments"][0] == forwarded_id
+    assert len(sent[0]["attachments"]) == 2
+
+
 class TestDelivery:
     def test_hook_acknowledges_only_after_output_is_flushed(self) -> None:
         events: list[str] = []

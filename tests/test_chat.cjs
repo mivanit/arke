@@ -69,6 +69,68 @@ const { chromium } = require(process.env.ARKE_PLAYWRIGHT_MODULE || 'playwright')
     assert.equal(files.uploads[0][2], 'hello');
     assert.equal(files.sends[0].text, '');
     assert.equal(files.sends[0].attachments.length, 1);
+    const attachmentNavigation = await page.evaluate(async () => {
+      const component = document.querySelector('arke-chat');
+      const file = { id: 'a'.repeat(32), name: 'already-sent.txt', size: 5 };
+      const results = [];
+      for (const mode of ['away', 'returned', 'edited', 'new-receipt']) {
+        let acknowledge;
+        const response = new Promise(resolve => { acknowledge = resolve; });
+        const id = 'file-navigation-' + mode;
+        await component.open({ id, owner: true, request: () => response });
+        component.attachments = [file]; component.editDraft(); component.renderControls();
+        const sending = component.send();
+        await component.open({ id: 'elsewhere', owner: true, request: async () => ({}) });
+        if (mode !== 'away') {
+          await component.open({ id, owner: true, request: async () => ({}) });
+          if (mode === 'edited') {
+            component.$('message').value = 'a newer draft'; component.$('message').dispatchEvent(new Event('input'));
+            await component.open({ id: 'elsewhere', owner: true, request: async () => ({}) });
+          } else if (mode === 'new-receipt') {
+            component.pending.request_id = 'newer-request';
+            sessionStorage.setItem(component.pendingKey(id), JSON.stringify(component.pending));
+          }
+        }
+        acknowledge({}); await sending;
+        if (mode !== 'returned') await component.open({ id, owner: true, request: async () => ({}) });
+        results.push({ mode, files: component.attachments.length, pending: component.pending?.request_id || null });
+      }
+      return results;
+    });
+    assert.deepEqual(attachmentNavigation, [
+      { mode: 'away', files: 0, pending: null },
+      { mode: 'returned', files: 0, pending: null },
+      { mode: 'edited', files: 1, pending: null },
+      { mode: 'new-receipt', files: 1, pending: 'newer-request' },
+    ]);
+    const queuedFiles = await page.evaluate(async () => {
+      const component = document.querySelector('arke-chat');
+      let respond, downloads = 0, connectedDownloads = 0;
+      const click = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () { downloads++; if (this.isConnected) connectedDownloads++; };
+      try {
+        await component.open({ id: 'queue-files', owner: true, request: () => new Promise(resolve => { respond = resolve; }) });
+        const file = { id: 'b'.repeat(32), name: 'picture.png', size: 5 };
+        const snapshot = { ...component.snapshot, active: 'running', state: 'running', queue: [{ id: 'queued-file', text: '', status: 'queued', attachments: [file] }] };
+        component.render(snapshot);
+        const row = component.$('queue').querySelector('button').parentElement;
+        const downloading = component.openFile(file, row);
+        component.render({ ...snapshot, preview: 'more tokens' });
+        const stable = row.isConnected;
+        respond(new Response('hello')); await downloading;
+        const previewing = component.openFile(file, row, true);
+        component.render({ ...snapshot, preview: 'still more tokens' });
+        respond(new Response(new Blob(['image'], { type: 'image/png' }))); await previewing;
+        const image = row.querySelector('img');
+        component.render({ ...snapshot, preview: 'yet more tokens' });
+        const previewRetained = !!image && image.isConnected;
+        const finishing = component.openFile(file, row);
+        component.render({ ...snapshot, queue: [] }); // Dispatch can remove the queued row too.
+        respond(new Response('hello')); await finishing;
+        return { stable, previewRetained, downloads, connectedDownloads };
+      } finally { HTMLAnchorElement.prototype.click = click; }
+    });
+    assert.deepEqual(queuedFiles, { stable: true, previewRetained: true, downloads: 2, connectedDownloads: 2 });
     const execution = await page.evaluate(async () => {
       const component = document.querySelector('arke-chat');
       const snapshot = { ...component.snapshot, runner: 'container', shell_command: 'docker exec -it --workdir /workspace arke-worker-fixture /bin/bash', abilities: { shell: true } };

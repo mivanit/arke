@@ -1306,7 +1306,7 @@ def main() -> None:
 
                     request_id = request_id or uuid.uuid4().hex
                     print(
-                        f"Attachment send request ID: {request_id} (reuse --request-id on retry)",
+                        f"Attachment upload request ID: {request_id} (reuse --request-id if an upload fails)",
                         file=sys.stderr,
                     )
                     for index, path in enumerate(attached_paths):
@@ -1316,6 +1316,17 @@ def main() -> None:
                             ).encode()
                         ).hexdigest()[:32]
                         attachment_ids.append(upload_file(Path(path), fid)["id"])
+                    replay = ["arke", "send", to, *text]
+                    for fid in attachment_ids:
+                        replay.extend(["--attachment", fid])
+                    if board:
+                        replay.append("--board")
+                    replay.extend(["--request-id", request_id])
+                    print(
+                        "If the send outcome is uncertain, retry using the uploaded files "
+                        "(same server and identity):\n" + shlex.join(replay),
+                        file=sys.stderr,
+                    )
                 r: dict[str, Any] = call(
                     "POST",
                     "/send",

@@ -3941,7 +3941,9 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     if time.monotonic() >= deadline:
                         raise HttpError(408, "upload timed out")
-                    chunk = self.rfile.read(min(remaining, files.CHUNK))
+                    chunk = self.rfile.read1(min(remaining, files.CHUNK))
+                    if time.monotonic() >= deadline:
+                        raise HttpError(408, "upload timed out")
                     if not chunk:
                         raise HttpError(400, "incomplete upload")
                     upload.write(chunk)

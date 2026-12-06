@@ -109,8 +109,8 @@ export class ArkeChat extends HTMLElement {
     this.$('message').onkeydown = e => {
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); this.send(); }
     };
-    this.$('message').oninput = () => { this.draftRevision++; this.resizeComposer(); };
-    this.$('interrupt').onchange = () => { this.draftRevision++; };
+    this.$('message').oninput = () => { this.editDraft(); this.resizeComposer(); };
+    this.$('interrupt').onchange = () => { this.editDraft(); };
     this.$('stop-retrying').onclick = () => this.stopRetrying();
     this.$('copy-shell').onclick = async () => {
       const command = this.$('shell-command').value, generation = this.generation;
@@ -150,7 +150,7 @@ export class ArkeChat extends HTMLElement {
     this.$('shell-label').hidden = true; this.$('copy-shell').hidden = true;
     this.$('message').disabled = false; this.$('stop').hidden = true; this.$('stop-now').hidden = true;
     this.$('send').disabled = true; this.$('earlier').hidden = true; this.$('earlier').disabled = false; this.$('latest').hidden = true; this.$('resume').hidden = true;
-    this.approvalsSignature = ''; this.$('error').textContent = ''; this.$('message').value = '';
+    this.queueRows = new Map(); this.approvalsSignature = ''; this.$('error').textContent = ''; this.$('message').value = '';
     this.$('interrupt').checked = false; this.$('interrupt').disabled = true;
     try { this.pending = id ? JSON.parse(sessionStorage.getItem(this.pendingKey(id)) || 'null') : null; } catch { this.pending = null; }
     try { this.attachments = draft ? draft.attachments : JSON.parse(sessionStorage.getItem(this.pendingKey(id) + '.files') || '[]'); } catch { this.attachments = []; }
@@ -234,6 +234,10 @@ export class ArkeChat extends HTMLElement {
   }
 
   pendingKey(cid) { return 'arke.pending.' + (this.viewer ? this.viewer.id + '.' : '') + cid; }
+  editDraft() {
+    this.draftRevision++;
+    try { sessionStorage.setItem(this.pendingKey(this.id) + '.revision', uuid()); } catch { /* memory-only */ }
+  }
   can(action) { return this.snapshot?.abilities ? !!this.snapshot.abilities[action] : (action === 'send' || action === 'interrupt' || this.owner); }
   revoked() { this.open({ id: null, request: this.request }); this.dispatchEvent(new CustomEvent('access-revoked', { bubbles: true, composed: true })); }
   clearStoredPending(key, pending) {
@@ -262,7 +266,7 @@ export class ArkeChat extends HTMLElement {
       const row = element('div', file.name + ' · ' + Math.ceil(file.size / 1000) + ' kB ', this.$('files'));
       const remove = element('button', 'Remove', row); remove.type = 'button';
       remove.disabled = !!this.pending || this.sending;
-      remove.onclick = () => { this.attachments = this.attachments.filter(item => item.id !== file.id); this.draftRevision++; this.renderFiles(); };
+      remove.onclick = () => { this.attachments = this.attachments.filter(item => item.id !== file.id); this.editDraft(); this.renderFiles(); };
     }
     for (const pending of this.failedUploads) {
       const row = element('div', pending.file.name + ' · Upload not confirmed ', this.$('files'));
@@ -289,7 +293,7 @@ export class ArkeChat extends HTMLElement {
         const uploaded = await request(path + id + '?name=' + encodeURIComponent(file.name), { method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' } });
         if (generation !== this.generation) return;
         this.failedUploads = this.failedUploads.filter(item => item !== pending);
-        this.attachments.push(uploaded); this.draftRevision++; this.renderFiles();
+        this.attachments.push(uploaded); this.editDraft(); this.renderFiles();
       }
       this.$('error').textContent = '';
     } catch (error) {
@@ -304,12 +308,12 @@ export class ArkeChat extends HTMLElement {
     try {
       const response = await request(path + (preview ? '?preview=1' : ''), { stream: true });
       const blob = await response.blob();
-      if (generation !== this.generation || !row.isConnected) return;
+      if (generation !== this.generation || (preview && !row.isConnected)) return;
       const url = URL.createObjectURL(blob); this.objectURLs.push(url);
       if (preview && ['image/png', 'image/jpeg', 'image/webp'].includes(blob.type)) {
         const image = element('img', undefined, row); image.src = url; image.alt = file.name; image.style.cssText = 'display:block;max-width:100%;max-height:360px';
       } else {
-        const link = element('a', undefined, row); link.href = url; link.download = file.name; link.click(); link.remove();
+        const link = element('a', undefined, this.shadowRoot); link.href = url; link.download = file.name; link.click(); link.remove();
         URL.revokeObjectURL(url); this.objectURLs = this.objectURLs.filter(item => item !== url);
       }
     } catch (error) { if (generation === this.generation) this.$('error').textContent = error.message; }
@@ -336,12 +340,24 @@ export class ArkeChat extends HTMLElement {
     this.sending = true; this.renderControls();
     const pendingKey = this.pendingKey(this.id), pending = this.pending, generation = this.generation, request = this.request, path = this.path('/messages');
     const draftRevision = this.pendingDraftRevision;
+    let storedRevision;
+    try { if (this.draftRevision === draftRevision) storedRevision = sessionStorage.getItem(pendingKey + '.revision'); } catch { /* memory-only */ }
+    let reconciled = false;
     try {
       await request(path, { method: 'POST', body: JSON.stringify(pending) });
+      // Reconcile the captured conversation even after navigation. A newer draft
+      // or retry receipt must survive an older send's acknowledgement.
+      let unchangedStoredDraft = false;
+      try {
+        const stored = JSON.parse(sessionStorage.getItem(pendingKey) || 'null');
+        unchangedStoredDraft = stored?.request_id === pending.request_id && storedRevision !== undefined && sessionStorage.getItem(pendingKey + '.revision') === storedRevision;
+        if (unchangedStoredDraft) sessionStorage.removeItem(pendingKey + '.files');
+      } catch { /* memory-only */ }
       this.clearStoredPending(pendingKey, pending);
-      if (generation !== this.generation) return;
+      if (generation !== this.generation && (this.sending || this.pendingKey(this.id) !== pendingKey || this.pending?.request_id !== pending.request_id)) return;
+      reconciled = true;
       this.pending = null;
-      if (this.draftRevision === draftRevision && this.$('message').value === pending.text) { this.$('message').value = ''; this.$('interrupt').checked = false; this.attachments = []; this.renderFiles(); }
+      if ((generation === this.generation ? this.draftRevision === draftRevision : unchangedStoredDraft) && this.$('message').value === pending.text) { this.$('message').value = ''; this.$('interrupt').checked = false; this.attachments = []; this.renderFiles(); }
       this.resizeComposer();
       this.$('send').textContent = 'Send'; this.$('error').textContent = this.snapshot?.error || '';
     } catch (error) {
@@ -353,7 +369,7 @@ export class ArkeChat extends HTMLElement {
         this.$('send').textContent = 'Send';
       } else this.$('send').textContent = 'Retry same message';
       this.$('error').textContent = error.message + (this.pending ? '\nDelivery is uncertain. Retry sends the same message with the same ID.' : '');
-    } finally { if (generation === this.generation) { this.sending = false; this.renderControls(); } }
+    } finally { if (generation === this.generation || reconciled) { this.sending = false; this.renderControls(); } }
   }
 
   async follow(controller) {
@@ -432,9 +448,17 @@ export class ArkeChat extends HTMLElement {
     }
     this.$('empty').hidden = !!this.history.size || !!snapshot.preview || !!snapshot.active;
     this.$('history').hidden = !this.history.size && !snapshot.active;
-    this.$('queue').replaceChildren();
+    const queueIds = new Set(snapshot.queue.map(item => item.id));
+    for (const [id, { box }] of this.queueRows) {
+      if (!queueIds.has(id)) { box.remove(); this.queueRows.delete(id); }
+    }
     for (const item of snapshot.queue) {
+      const signature = JSON.stringify([item, this.can('queue')]);
+      const existing = this.queueRows.get(item.id);
+      if (existing?.signature === signature) { this.$('queue').append(existing.box); continue; }
+      existing?.box.remove();
       const box = element('div', undefined, this.$('queue')); box.className = 'pending';
+      this.queueRows.set(item.id, { signature, box });
       const label = { queued: 'Queued message', held: 'Waiting message', uncertain: 'Delivery uncertain' }[item.status] || item.status;
       element('b', label + ' · ' + originLabel(item.origin, item.actor, this.viewer), box);
       element('p', item.text, box);

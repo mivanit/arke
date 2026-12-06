@@ -13,6 +13,7 @@ import pytest
 
 from arke.execution import ExecutionContext
 from arke.harnesses import Event, Launch
+from arke.harnesses.base import Turn
 from arke.runner import Runner
 from tests.native_fixtures import CLAUDE_FIXTURE, CODEX_FIXTURE
 from tests.test_harness_adapters import clear_billing
@@ -36,6 +37,57 @@ async def complete(runner: Runner, *, interrupt: bool = False) -> list[Event]:
                 await runner.respond(event.data["request_id"], {"allow": True})
     assert events[-1].kind == "completed"
     return events
+
+
+@pytest.mark.parametrize(
+    "reply", [{"result": None}, {"error": "unknown worker operation"}]
+)
+def test_older_worker_rejects_attachments_before_native_submission(
+    tmp_path: Path, reply: dict[str, Any]
+) -> None:
+    capture = tmp_path / "requests.jsonl"
+
+    class OldWorker(Runner):
+        def command(self) -> list[str]:
+            return [
+                sys.executable,
+                "-c",
+                """
+import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    message = json.loads(line)
+    with Path(sys.argv[1]).open('a') as stream:
+        stream.write(line)
+    response = json.loads(sys.argv[2]) if message['method'] == 'capabilities' else {'result': None}
+    print(json.dumps({'id': message['id'], **response}), flush=True)
+    if message['method'] == 'run':
+        print(json.dumps({'event': {'kind': 'completed', 'data': {}}}), flush=True)
+    if message['method'] == 'close':
+        break
+""",
+                str(capture),
+                json.dumps(reply),
+            ]
+
+    async def scenario() -> None:
+        runner = OldWorker(Launch("codex", tmp_path))
+        try:
+            await runner.open(None)
+            # Older workers still support plain text, but cannot silently drop files.
+            assert [event.kind async for event in runner.run("hello")] == ["completed"]
+            with pytest.raises(RuntimeError, match="Rebuild the worker image"):
+                _ = [
+                    event async for event in runner.run(Turn("", [{"path": "/unused"}]))
+                ]
+        finally:
+            await runner.close()
+        requests = [json.loads(line) for line in capture.read_text().splitlines()]
+        assert [r["params"] for r in requests if r["method"] == "run"] == [
+            {"text": "hello"}
+        ]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("container", [False, True])
@@ -192,20 +244,28 @@ def test_worker_forwards_only_injected_bus_callback(
     # This fake native CLI exercises the same worker socket that the stdio MCP
     # server uses, without loading a model or opening a network listener.
     source = CODEX_FIXTURE.replace(
-        "import json, sys", "import json, sys, socket, tomllib"
+        "import json, sys", "import json, sys, socket, tomllib, time"
     )
     source = source.replace(
         "        turn += 1",
         """        turn += 1
         setting = next(arg for arg in sys.argv if arg.startswith("mcp_servers.arke.env="))
         socket_path = tomllib.loads("env=" + setting.split("=", 1)[1])["env"]["ARKE_MANAGED_SOCKET"]
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.connect("\\0" + socket_path[1:])
-            connection.sendall(json.dumps({"tool": "inbox", "data": {}}).encode() + b"\\n")
-            response = json.loads(connection.makefile("rb").readline())
-        assert response == {"result": {"message": "scoped mailbox fixture"}}, response
+        response = None
+        try:
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.connect("\\0" + socket_path[1:])
+                if EXPECT_PEER_REJECTION:
+                    time.sleep(0.02)  # Exercise rejection before the request is written.
+                connection.sendall(json.dumps({"tool": "inbox", "data": {}}).encode() + b"\\n")
+                reply = connection.makefile("rb").readline()
+                response = json.loads(reply) if reply else None
+        except (BrokenPipeError, ConnectionResetError):
+            assert EXPECT_PEER_REJECTION
+        # A rejected peer may observe socket closure instead of the error frame.
+        assert (EXPECT_PEER_REJECTION and response is None) or response == {"result": {"message": "scoped mailbox fixture"}}, response
 """,
-    )
+    ).replace("EXPECT_PEER_REJECTION", str(not same_user))
     if not same_user:
         source = source.replace(
             '{"result": {"message": "scoped mailbox fixture"}}',

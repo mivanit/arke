@@ -712,6 +712,9 @@ Uploads finish before the message is sent. Retry an uncertain upload or send usi
 same ID. Removing a file from a draft only detaches it; Arke never automatically deletes
 completed uploads, abandoned uploads, or partial transfers. There is no total storage quota;
 monitor free space. A full disk rejects writes rather than evicting retained attachments.
+After CLI uploads finish, `arke send --attach` prints an exact retry command using
+`--attachment` IDs. Use that command if the send response is lost: it recovers the same
+message even if the original local files have since changed or disappeared.
 
 Original files live at `<web.state_dir>/files/objects/<file-id>`. Set `[web].files_dir`
 to use a different disk; paths in a web configuration are relative to that configuration.
@@ -735,6 +738,8 @@ view at `/mnt/arke/attachments`, read-only; it cannot see other conversations or
 An owner-local process is trusted and runs as the service user. These mounts do not prevent
 agents from copying content into their workspace or retaining it in native history.
 Rebuild worker images when deploying the updated supervisor and worker protocol.
+Before sending attachments, the supervisor checks worker support and refuses the turn
+with a rebuild instruction if the worker is too old. Plain text remains compatible.
 
 Custom frontends use `POST /api/conversations/{cid}/files/{id}?name=FILENAME`
 with `Content-Type: application/octet-stream` and raw file bytes; choose 32 lowercase hex
@@ -742,6 +747,9 @@ characters for `id`. Exact retries return the existing metadata; different bytes
 under the same ID are rejected. Submit the ordered IDs in `attachments` alongside the
 usual `/messages` request. Download with `GET /api/conversations/{cid}/files/{id}`;
 `?preview=1` permits validated raster previews. IDs are scoped to this service, not global.
+Uploads have a 120-second transfer deadline. Managed tools release cancelled transfers;
+expired transfers also release their slots on the next file operation. Partial bytes remain
+on disk, consistent with the retention policy.
 
 Back up standalone conversations with:
 

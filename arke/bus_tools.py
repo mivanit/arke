@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -80,19 +81,25 @@ def main() -> None:
         with open_regular(source) as stream:
             if os.fstat(stream.fileno()).st_size > MAX_FILE_BYTES:
                 raise ValueError("file exceeds 10 MB")
-            call("file_begin", {"id": upload_id, "name": source.name})
-            offset = 0
-            while chunk := stream.read(CHUNK):
-                call(
-                    "file_write",
-                    {
-                        "id": upload_id,
-                        "offset": offset,
-                        "data": base64.b64encode(chunk).decode(),
-                    },
-                )
-                offset += len(chunk)
-            return call("file_finish", {"id": upload_id})
+            try:
+                call("file_begin", {"id": upload_id, "name": source.name})
+                offset = 0
+                while chunk := stream.read(CHUNK):
+                    call(
+                        "file_write",
+                        {
+                            "id": upload_id,
+                            "offset": offset,
+                            "data": base64.b64encode(chunk).decode(),
+                        },
+                    )
+                    offset += len(chunk)
+                return call("file_finish", {"id": upload_id})
+            finally:
+                # Idempotent even if begin/finish succeeded but its reply was lost.
+                # Failed cleanup is covered by the host's transfer deadline.
+                with contextlib.suppress(Exception):
+                    call("file_abort", {"id": upload_id})
 
     @server.tool()
     def arke_download(file_id: str, destination: str) -> Any:

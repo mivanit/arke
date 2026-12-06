@@ -10,7 +10,7 @@ import json
 import sqlite3
 import uuid
 from pathlib import Path
-from types import TracebackType
+from types import SimpleNamespace, TracebackType
 from typing import Any, Literal
 
 import pytest
@@ -437,7 +437,9 @@ def test_worker_delivers_structured_turn_without_encoding_bytes_in_frames(
 
 def test_managed_file_chunks_keep_execution_scope_and_publish_on_send(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import arke.dashboard as dashboard_module
     from arke.execution import ExecutionContext
 
     root = tmp_path / "bus"
@@ -493,6 +495,46 @@ def test_managed_file_chunks_keep_execution_scope_and_publish_on_send(
             and base64.b64decode(read.json()["data"]) == b"hello"
         )
         assert call("file_read", {"id": fid, "offset": -1}).status_code == 400
+        # A cancelled client releases its slot without deleting partial bytes.
+        abandoned = uuid.uuid4().hex
+        assert (
+            call("file_begin", {"id": abandoned, "name": "partial"}).status_code == 200
+        )
+        assert (
+            call(
+                "file_write", {"id": abandoned, "offset": 0, "data": "eA=="}
+            ).status_code
+            == 200
+        )
+        part = dashboard.file_uploads[(cid, abandoned)][2]
+        assert call("file_abort", {"id": abandoned}).status_code == 200
+        assert call("file_abort", {"id": abandoned}).status_code == 200
+        assert part.stream.closed and part.path.read_bytes() == b"x"
+
+        # A crashed client cannot hold all slots across subsequent agent turns.
+        clock = [1000.0]
+        monkeypatch.setattr(
+            dashboard_module,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: clock[0], time=dashboard_module.time.time
+            ),
+        )
+        for _ in range(4):
+            assert (
+                call(
+                    "file_begin", {"id": uuid.uuid4().hex, "name": "partial"}
+                ).status_code
+                == 200
+            )
+        parts = [entry[2] for entry in dashboard.file_uploads.values()]
+        assert call("file_begin", {"id": abandoned, "name": "new"}).status_code == 400
+        clock[0] += 120
+        expired_id = next(iter(dashboard.file_uploads))[1]
+        assert call("file_finish", {"id": expired_id}).status_code == 400
+        assert call("file_begin", {"id": abandoned, "name": "new"}).status_code == 200
+        assert len(dashboard.file_uploads) == 1
+        assert all(part.stream.closed and part.path.exists() for part in parts)
         assert (
             client.get(
                 "/api/project-files/" + fid + "?project=/humans", headers=OWNER
@@ -503,6 +545,98 @@ def test_managed_file_chunks_keep_execution_scope_and_publish_on_send(
             dashboard.capabilities.pop(cid)
         assert call("file_read", {"id": fid}).status_code == 401
         assert client.get("/files/" + fid, headers=cap).status_code == 401
+
+
+@pytest.mark.parametrize("delay", [20, 121])
+def test_http_upload_deadline_bounds_buffered_reads(
+    bus: Any, monkeypatch: pytest.MonkeyPatch, delay: int
+) -> None:
+    import server
+
+    clock = [0.0]
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    class Drip(io.RawIOBase):
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, buffer: Any) -> int:
+            clock[0] += delay
+            buffer[0] = ord("x")
+            return 1
+
+    handler: Any = object.__new__(server.Handler)
+    handler.bus = bus
+    handler.headers = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": "8",
+    }
+    handler.connection = SimpleNamespace(settimeout=lambda _: None)
+    replies = []
+    handler.reply = lambda status, body: replies.append((status, body))
+    fid = uuid.uuid4().hex
+    with io.BufferedReader(Drip()) as stream:
+        handler.rfile = stream
+        handler.file_transfer("POST", fid, {"name": ["slow.txt"]}, "human")
+    assert replies == [(408, {"error": "upload timed out"})]
+    assert clock[0] <= 120 + delay
+    with pytest.raises(KeyError):
+        bus.files.get(fid, "bus", "human")
+    # Failure releases capacity, and retained partial bytes are still present.
+    assert list(bus.files.temporary.iterdir())
+    for _ in range(4):
+        assert bus.upload_slots.acquire(blocking=False)
+    assert not bus.upload_slots.acquire(blocking=False)
+    for _ in range(4):
+        bus.upload_slots.release()
+
+
+@pytest.mark.parametrize("failure", ["file_begin", "file_write", "file_finish", None])
+def test_mcp_upload_releases_transfer_even_when_reply_is_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    from mcp.server import mcpserver
+
+    from arke import bus_tools
+
+    registered: dict[str, Any] = {}
+
+    class Tools:
+        def __init__(self, name: str) -> None:
+            pass
+
+        def tool(self) -> Any:
+            def register(function: Any) -> Any:
+                registered[function.__name__] = function
+                return function
+
+            return register
+
+        def run(self) -> None:
+            pass
+
+    operations = []
+
+    def request(req: Any, timeout: int) -> Any:
+        tool = req.full_url.rsplit("/", 1)[1]
+        operations.append(tool)
+        if tool == failure:
+            raise OSError("response lost")
+        return io.BytesIO(b"{}")
+
+    monkeypatch.delenv("ARKE_MANAGED_SOCKET", raising=False)
+    monkeypatch.setenv("ARKE_MANAGED_URL", "http://bus.test")
+    monkeypatch.setattr(mcpserver, "MCPServer", Tools)
+    monkeypatch.setattr(bus_tools.urllib.request, "urlopen", request)
+    bus_tools.main()
+    source = tmp_path / "input.txt"
+    source.write_text("hello")
+    if failure:
+        with pytest.raises(OSError, match="response lost"):
+            registered["arke_upload"](str(source), "a" * 32)
+    else:
+        assert registered["arke_upload"](str(source), "a" * 32) == {}
+    assert operations[0] == "file_begin" and operations[-1] == "file_abort"
 
 
 def test_upload_commit_failure_keeps_bytes_for_exact_retry(tmp_path: Path) -> None:

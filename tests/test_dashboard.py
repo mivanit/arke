@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +16,26 @@ from arke.execution import ExecutionContext
 from arke.webapp import create_app
 from tests.test_conversation_web import CHAT, OWNER, config
 from tests.test_sessions import FakeAdapter
+
+
+def test_poller_waking_during_shutdown_does_not_read_closed_conversations(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from arke import dashboard as module
+
+    dashboard: Any = object.__new__(module.Dashboard)
+    dashboard.stop_event = threading.Event()
+    dashboard.conversations = SimpleNamespace(
+        list_conversations=Mock(side_effect=AssertionError("database already closed"))
+    )
+
+    async def shutdown_during_sleep(delay: float) -> None:
+        dashboard.stop_event.set()
+
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(sleep=shutdown_during_sleep))
+    asyncio.run(dashboard.poll())
+    dashboard.conversations.list_conversations.assert_not_called()
+    assert not caplog.records
 
 
 def test_dashboard_bus_scopes_and_paused_mail(
